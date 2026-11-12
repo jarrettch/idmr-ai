@@ -22,6 +22,8 @@ Vector search recovered sources for some misspelled queries, but chunks from the
 2. **Retrieve passages.** General search combines OpenAI embeddings in pgvector, Postgres full-text search, and trigram title matching with reciprocal rank fusion. Named-document searches can resolve alternate lecture names, dates, and catalog numbers. [Retrieval](src/lib/retrieval.ts) · [Title resolver](src/lib/resolve-document.ts)
 3. **Stream the answer.** Claude receives the retrieved passages and their metadata, then streams an answer to the Next.js interface through the Vercel AI SDK. [Chat UI](src/app/page.tsx)
 
+The chat endpoint is rate limited before it calls either provider, so a public URL cannot run up an unbounded bill. Three fixed-window counters live in Postgres: ten requests a minute and a hundred a day per client, plus a site-wide daily cap. Each is overridable, and a refused request returns the message the interface shows the user. [Rate limiting](src/lib/rate-limit.ts)
+
 The ingestion scripts strip transcription boilerplate before chunking and embedding the source text. [Ingestion scripts](scripts/)
 
 **Stack** · Next.js, React, TypeScript, Tailwind CSS, Vercel AI SDK, Anthropic, OpenAI, Supabase Postgres with pgvector, Playwright
@@ -37,6 +39,17 @@ OPENAI_API_KEY=
 ANTHROPIC_API_KEY=
 ```
 
+Optional environment variables, useful when a deployment needs different caps. Each defaults to the value shown, and `0` disables that cap.
+
+```dotenv
+RATE_LIMIT_IP_PER_MINUTE=10
+RATE_LIMIT_IP_PER_DAY=100
+RATE_LIMIT_GLOBAL_PER_DAY=2000
+RATE_LIMIT_SALT=
+```
+
+Client addresses are hashed with `RATE_LIMIT_SALT` before they are used as counter keys, so no raw address is stored. Unset, the salt falls back to the Supabase secret.
+
 Keep the Supabase secret and API keys server-side. The raw corpus and database contents are stored separately. To seed your own database, supply transcript JSON files in `data/raw/` with `title`, `speaker`, `date`, `url`, and `content` fields. Put a JSON array of `{ "page": 1, "content": "…" }` objects in `data/pdf_raw/textbook.json`. [Chunking script](scripts/chunk.ts)
 
 ```sh
@@ -50,7 +63,7 @@ Open `http://localhost:3000`.
 
 ## Tests and benchmark
 
-These checks run without provider keys or a database. Playwright mocks the chat endpoint to exercise the conversation UI.
+These checks run without provider keys or a database. Playwright mocks the chat endpoint to exercise the conversation UI and the rate-limit banner.
 
 ```sh
 npm run test:resolve

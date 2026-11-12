@@ -174,6 +174,139 @@ async function main(): Promise<void> {
     );
   }
 
+  // --------------------------------------------------------------------------
+  // Rate limiting
+  //
+  // Driven through synthetic keys with explicit limits, so the live caps are
+  // untouched and the probe rows can be deleted afterwards. The one shared
+  // thing these checks do touch is the site-wide daily counter, which they
+  // advance by a single request — out of a 2000/day cap.
+  // --------------------------------------------------------------------------
+
+  type LimitRow = {
+    allowed: boolean;
+    scope: string | null;
+    retry_after: number;
+    ip_minute: number;
+    ip_day: number;
+    global_day: number;
+  };
+
+  async function callLimiter(
+    key: string,
+    overrides: Partial<{
+      p_ip_minute_limit: number;
+      p_ip_day_limit: number;
+      p_global_day_limit: number;
+    }> = {}
+  ): Promise<{ row: LimitRow | undefined; error: string }> {
+    const { data, error } = await supabase.rpc("check_rate_limit", {
+      p_key: key,
+      p_ip_minute_limit: 1000,
+      p_ip_day_limit: 1000,
+      p_global_day_limit: 0,
+      ...overrides,
+    });
+    return {
+      row: (data as LimitRow[] | null)?.[0],
+      error: error?.message ?? "none",
+    };
+  }
+
+  // Latest window rather than a computed UTC midnight, so this does not
+  // depend on the database's timezone.
+  async function globalDayCount(): Promise<number> {
+    const { data } = await supabase
+      .from("rate_limit_counters")
+      .select("requests")
+      .eq("bucket", "global:day")
+      .order("window_start", { ascending: false })
+      .limit(1);
+    return (data as Array<{ requests: number }> | null)?.[0]?.requests ?? 0;
+  }
+
+  const probe = `check-${Math.random().toString(16).slice(2, 10)}`;
+
+  const firstCall = await callLimiter(probe, { p_ip_minute_limit: 2 });
+  check(
+    "check_rate_limit exists and allows a first request",
+    firstCall.error === "none" && firstCall.row?.allowed === true,
+    `error=${firstCall.error} row=${JSON.stringify(firstCall.row)} (apply supabase/schema.sql if the function is missing)`
+  );
+
+  await callLimiter(probe, { p_ip_minute_limit: 2 });
+  const burst = await callLimiter(probe, { p_ip_minute_limit: 2 });
+  const burstRetry = burst.row?.retry_after ?? -1;
+  check(
+    "check_rate_limit refuses a burst past the per-minute cap",
+    burst.row?.allowed === false &&
+      burst.row?.scope === "ip_minute" &&
+      burstRetry > 0 &&
+      burstRetry <= 60,
+    `row=${JSON.stringify(burst.row)} (expected scope=ip_minute with retry_after inside the minute)`
+  );
+
+  // The probe has four requests on its day counter by now, so a cap of three
+  // must refuse — and must report the day scope, not the minute one.
+  const daily = await callLimiter(probe, { p_ip_day_limit: 3 });
+  const dailyRetry = daily.row?.retry_after ?? -1;
+  check(
+    "check_rate_limit refuses past the per-day cap with the day's reset",
+    daily.row?.allowed === false &&
+      daily.row?.scope === "ip_day" &&
+      dailyRetry > 0 &&
+      dailyRetry <= 86400,
+    `row=${JSON.stringify(daily.row)} ip_day=${daily.row?.ip_day ?? "?"}`
+  );
+
+  // The property that keeps the site-wide cap from becoming an amplifier:
+  // a request already refused by its own cap must not advance the global
+  // counter. (Assumes no concurrent live traffic between the two reads.)
+  const amplify = `check-${Math.random().toString(16).slice(2, 10)}`;
+  await callLimiter(amplify, {
+    p_ip_minute_limit: 1,
+    p_global_day_limit: 2000,
+  });
+  const beforeRefused = await globalDayCount();
+  const refused = await callLimiter(amplify, {
+    p_ip_minute_limit: 1,
+    p_global_day_limit: 2000,
+  });
+  const afterRefused = await globalDayCount();
+  check(
+    "a request refused by its own cap does not advance the global counter",
+    refused.row?.allowed === false &&
+      refused.row?.scope === "ip_minute" &&
+      afterRefused === beforeRefused,
+    `before=${beforeRefused} after=${afterRefused} row=${JSON.stringify(refused.row)}`
+  );
+
+  // Trip the global branch against whatever the counter already stands at,
+  // so the assertion holds on a quiet day and a busy one alike.
+  const currentGlobal = await globalDayCount();
+  const globalTrip = await callLimiter(
+    `check-${Math.random().toString(16).slice(2, 10)}`,
+    { p_global_day_limit: currentGlobal }
+  );
+  check(
+    "check_rate_limit refuses everyone once the site-wide cap is reached",
+    currentGlobal > 0 &&
+      globalTrip.row?.allowed === false &&
+      globalTrip.row?.scope === "global_day" &&
+      (globalTrip.row?.global_day ?? 0) > currentGlobal,
+    `cap=${currentGlobal} row=${JSON.stringify(globalTrip.row)}`
+  );
+
+  const { error: cleanupError } = await supabase
+    .from("rate_limit_counters")
+    .delete()
+    .like("bucket", "ip:%:check-%");
+  check(
+    "rate limit probe rows are removed",
+    !cleanupError,
+    `error=${cleanupError?.message ?? "none"} (leftover ip:*:check-* rows are harmless but should not accumulate)`
+  );
+
   if (failed > 0) {
     console.error(`\n${failed} live pipeline check(s) FAILED`);
     process.exit(1);

@@ -8,6 +8,15 @@ import { chunkTranscript } from "./chunk";
 import { shouldIncludeDocument } from "./document-policy";
 import { planTailTrims, planFullSnapshot } from "./reconcile";
 import { resolveDocumentTitle } from "../src/lib/resolve-document";
+import {
+  DEFAULT_RATE_LIMITS,
+  clientAddress,
+  clientKey,
+  parseLimit,
+  rateLimitMessage,
+  rateLimitResponse,
+  rateLimits,
+} from "../src/lib/rate-limit";
 
 interface Check {
   name: string;
@@ -263,6 +272,145 @@ checks.push({
   run: () => !snapshot.staleChunkIds.includes(15),
   detail:
     "absent docs are deleted as document rows (chunks cascade); their chunks must not double-appear in staleChunkIds",
+});
+
+// ----------------------------------------------------------------------------
+// Rate limiting (pure helpers; the counters themselves are a live check)
+// ----------------------------------------------------------------------------
+
+checks.push({
+  name: "client address prefers the platform header over a spoofable one",
+  run: () =>
+    clientAddress(
+      new Headers({
+        "x-vercel-forwarded-for": "198.51.100.7",
+        "x-forwarded-for": "1.2.3.4, 198.51.100.7",
+      })
+    ) === "198.51.100.7",
+  detail:
+    "x-forwarded-for is client-settable; x-vercel-forwarded-for is written by the platform",
+});
+checks.push({
+  name: "client address takes the leftmost x-forwarded-for entry",
+  run: () =>
+    clientAddress(new Headers({ "x-forwarded-for": " 203.0.113.9 , 10.0.0.1" })) ===
+    "203.0.113.9",
+  detail: "the originating client is the first hop, not the last proxy",
+});
+checks.push({
+  name: "client address falls back to a shared bucket with no headers",
+  run: () => clientAddress(new Headers()) === "unknown",
+  detail:
+    "a host that forwards nothing at all must still land in some bucket, not escape the cap",
+});
+checks.push({
+  name: "client key stores a salted digest rather than the address",
+  run: () => {
+    const headers = new Headers({ "x-real-ip": "203.0.113.9" });
+    const key = clientKey(headers, { RATE_LIMIT_SALT: "pepper" });
+    const other = clientKey(headers, { RATE_LIMIT_SALT: "other" });
+    return (
+      /^[0-9a-f]{16}$/.test(key) &&
+      !key.includes("203") &&
+      key !== other &&
+      key === clientKey(headers, { RATE_LIMIT_SALT: "pepper" })
+    );
+  },
+  detail: "must be stable per address, salt-dependent, and contain no raw IP",
+});
+checks.push({
+  name: "limits fall back to the default on unusable env values",
+  run: () =>
+    [undefined, "", "   ", "abc", "-5", "NaN"].every(
+      (raw) => parseLimit(raw, 10) === 10
+    ) &&
+    parseLimit("0", 10) === 0 &&
+    parseLimit("25", 10) === 25 &&
+    parseLimit("25.9", 10) === 25,
+  detail:
+    "a typo must not silently remove the cap; an explicit 0 must still disable it",
+});
+checks.push({
+  name: "limits read every cap from the environment",
+  run: () => {
+    const limits = rateLimits({
+      RATE_LIMIT_IP_PER_MINUTE: "3",
+      RATE_LIMIT_IP_PER_DAY: "30",
+      RATE_LIMIT_GLOBAL_PER_DAY: "300",
+    });
+    const defaults = rateLimits({});
+    return (
+      limits.ipMinute === 3 &&
+      limits.ipDay === 30 &&
+      limits.globalDay === 300 &&
+      defaults.ipMinute === DEFAULT_RATE_LIMITS.ipMinute &&
+      defaults.ipDay === DEFAULT_RATE_LIMITS.ipDay &&
+      defaults.globalDay === DEFAULT_RATE_LIMITS.globalDay
+    );
+  },
+  detail: "each cap has its own override and its own default",
+});
+checks.push({
+  name: "refusal copy names the right window and reads as a message",
+  run: () => {
+    const burst = rateLimitMessage({
+      allowed: false,
+      scope: "ip_minute",
+      retryAfter: 1,
+      ipMinute: 11,
+      ipDay: 11,
+      globalDay: 0,
+      degraded: false,
+    });
+    const daily = rateLimitMessage({
+      allowed: false,
+      scope: "ip_day",
+      retryAfter: 3600,
+      ipMinute: 1,
+      ipDay: 101,
+      globalDay: 0,
+      degraded: false,
+    });
+    const global = rateLimitMessage({
+      allowed: false,
+      scope: "global_day",
+      retryAfter: 60,
+      ipMinute: 1,
+      ipDay: 1,
+      globalDay: 2001,
+      degraded: false,
+    });
+    return (
+      burst.includes("1 second.") &&
+      daily.includes("60 minutes") &&
+      global.includes("everyone") &&
+      [burst, daily, global].every((m) => !/\b(429|scope|ip_)/.test(m))
+    );
+  },
+  detail:
+    "this text is shown to the user verbatim, so it must not leak scope names or status codes",
+});
+checks.push({
+  name: "refusal response carries Retry-After and the plain-text body",
+  run: () => {
+    const response = rateLimitResponse({
+      allowed: false,
+      scope: "ip_minute",
+      retryAfter: 42,
+      ipMinute: 11,
+      ipDay: 11,
+      globalDay: 0,
+      degraded: false,
+    });
+    return (
+      response.status === 429 &&
+      response.headers.get("retry-after") === "42" &&
+      response.headers.get("x-ratelimit-scope") === "ip_minute" &&
+      (response.headers.get("content-type") ?? "").startsWith("text/plain")
+    );
+  },
+  detail:
+    "the AI SDK surfaces a non-OK body as error.message, so it must be plain text",
 });
 
 let failed = 0;

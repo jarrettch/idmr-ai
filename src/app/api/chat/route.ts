@@ -9,6 +9,11 @@ import {
   searchWithinDocument,
   type ChunkResult,
 } from "@/lib/retrieval";
+import {
+  checkRateLimit,
+  clientKey,
+  rateLimitResponse,
+} from "@/lib/rate-limit";
 
 const retrievalTools = {
   search_by_content: tool({
@@ -42,6 +47,15 @@ const retrievalTools = {
 };
 
 export async function POST(req: Request) {
+  // Before anything that costs money. This endpoint is public and unauthed,
+  // so the caps in supabase/schema.sql are the only thing bounding the
+  // provider bill. A refused request returns a 429 whose body the chat UI
+  // shows to the user.
+  const rateLimit = await checkRateLimit(clientKey(req.headers));
+  if (!rateLimit.allowed) {
+    return rateLimitResponse(rateLimit);
+  }
+
   const { messages }: { messages: UIMessage[] } = await req.json();
 
   const lastUserMessage = [...messages]

@@ -15,7 +15,8 @@ import {
 } from "@/lib/conversations";
 
 export default function Home() {
-  const { messages, sendMessage, setMessages, status } = useChat();
+  const { messages, sendMessage, setMessages, status, error, clearError } =
+    useChat();
   const [input, setInput] = useState("");
   const [conversations, setConversations] = useState<ConversationMeta[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -66,6 +67,7 @@ export default function Home() {
 
   function selectConversation(id: string) {
     if (isLoading || id === activeId) return;
+    clearError();
     setActiveId(id);
     setMessages(loadMessages(id));
     setSidebarOpen(false);
@@ -108,6 +110,7 @@ export default function Home() {
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!input.trim() || isLoading || !activeId) return;
+    clearError();
     sendMessage({ text: input });
     setInput("");
     if (textareaRef.current) {
@@ -270,6 +273,26 @@ export default function Home() {
             )}
             <div ref={messagesEndRef} />
           </div>
+
+          {error && (
+            <div
+              data-testid="chat-error"
+              role="alert"
+              className="mb-2 flex items-start gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
+            >
+              <span className="flex-1">
+                {error.message.trim() ||
+                  "Something went wrong. Please try again."}
+              </span>
+              <button
+                onClick={clearError}
+                aria-label="Dismiss error"
+                className="shrink-0 text-rose-300/60 hover:text-rose-200"
+              >
+                &#215;
+              </button>
+            </div>
+          )}
 
           <form
             onSubmit={handleSubmit}

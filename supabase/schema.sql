@@ -344,21 +344,156 @@ language sql stable as $$
 $$;
 
 -- ============================================================================
+-- Rate limiting
+-- ============================================================================
+
+-- Fixed-window request counters. One row per (bucket, window), where the
+-- bucket name encodes both which limit is being enforced and who it applies
+-- to — 'ip:minute:203.0.113.9', 'ip:day:203.0.113.9', 'global:day'.
+--
+-- Fixed windows rather than a sliding log because this is a spend guard, not
+-- a fairness mechanism: a 2x burst straddling a window boundary costs little,
+-- and one row per window is far cheaper to keep than one row per request.
+create table if not exists rate_limit_counters (
+  bucket        text not null,
+  window_start  timestamptz not null,
+  requests      integer not null default 0,
+  primary key (bucket, window_start)
+);
+
+create index if not exists rate_limit_counters_window_start_idx
+  on rate_limit_counters (window_start);
+
+-- Count one request against three caps and say whether it may proceed.
+--
+-- Returns a single row: `allowed`, the `scope` that refused it, how many
+-- seconds until that window resets, and the three running counts (useful for
+-- response headers and for the live checks).
+--
+-- Any limit passed as 0 is disabled, which is how the limiter is turned off
+-- without removing the call site.
+create or replace function check_rate_limit(
+  p_key              text,
+  p_ip_minute_limit  int default 10,
+  p_ip_day_limit     int default 100,
+  p_global_day_limit int default 2000
+)
+returns table (
+  allowed      boolean,
+  scope        text,
+  retry_after  int,
+  ip_minute    int,
+  ip_day       int,
+  global_day   int
+)
+language plpgsql as $$
+declare
+  v_now          timestamptz := now();
+  v_minute_start timestamptz := date_trunc('minute', v_now);
+  v_day_start    timestamptz := date_trunc('day', v_now);
+  v_ip_minute    int := 0;
+  v_ip_day       int := 0;
+  v_global_day   int := 0;
+begin
+  -- Opportunistic garbage collection, so the table stays bounded without
+  -- pg_cron. Windows older than two days can never be current again.
+  if random() < 0.005 then
+    delete from rate_limit_counters
+    where window_start < v_now - interval '2 days';
+  end if;
+
+  if p_ip_minute_limit > 0 then
+    insert into rate_limit_counters as rlc (bucket, window_start, requests)
+    values ('ip:minute:' || p_key, v_minute_start, 1)
+    on conflict (bucket, window_start)
+      do update set requests = rlc.requests + 1
+    returning rlc.requests into v_ip_minute;
+  end if;
+
+  if p_ip_day_limit > 0 then
+    insert into rate_limit_counters as rlc (bucket, window_start, requests)
+    values ('ip:day:' || p_key, v_day_start, 1)
+    on conflict (bucket, window_start)
+      do update set requests = rlc.requests + 1
+    returning rlc.requests into v_ip_day;
+  end if;
+
+  -- Refused requests still count against the caller's own windows, so a
+  -- client that keeps hammering stays locked out rather than resetting the
+  -- clock by backing off for a moment.
+  if p_ip_minute_limit > 0 and v_ip_minute > p_ip_minute_limit then
+    return query select
+      false,
+      'ip_minute'::text,
+      greatest(1, ceil(extract(epoch from (v_minute_start + interval '1 minute') - v_now))::int),
+      v_ip_minute,
+      v_ip_day,
+      0;
+    return;
+  end if;
+
+  if p_ip_day_limit > 0 and v_ip_day > p_ip_day_limit then
+    return query select
+      false,
+      'ip_day'::text,
+      greatest(1, ceil(extract(epoch from (v_day_start + interval '1 day') - v_now))::int),
+      v_ip_minute,
+      v_ip_day,
+      0;
+    return;
+  end if;
+
+  -- The global counter is touched only by requests that already passed their
+  -- per-IP caps, i.e. only by requests that are about to cost money. Counting
+  -- refused requests here would turn the site-wide cap into an amplifier: a
+  -- handful of hammering clients could trip it and close the endpoint for
+  -- everyone. It is a single hot row per day, which serialises concurrent
+  -- requests on one row lock — immaterial at this traffic, worth knowing.
+  if p_global_day_limit > 0 then
+    insert into rate_limit_counters as rlc (bucket, window_start, requests)
+    values ('global:day', v_day_start, 1)
+    on conflict (bucket, window_start)
+      do update set requests = rlc.requests + 1
+    returning rlc.requests into v_global_day;
+
+    if v_global_day > p_global_day_limit then
+      return query select
+        false,
+        'global_day'::text,
+        greatest(1, ceil(extract(epoch from (v_day_start + interval '1 day') - v_now))::int),
+        v_ip_minute,
+        v_ip_day,
+        v_global_day;
+      return;
+    end if;
+  end if;
+
+  return query select true, null::text, 0, v_ip_minute, v_ip_day, v_global_day;
+end;
+$$;
+
+-- Only the server may spend the budget. PostgREST grants execute to PUBLIC by
+-- default, which would let a leaked publishable key burn counters.
+revoke execute on function check_rate_limit(text, int, int, int) from anon, authenticated;
+
+-- ============================================================================
 -- Row Level Security
 -- ============================================================================
 --
 -- The chat route runs server-side with the Secret key, which bypasses RLS.
--- We enable RLS on documents/chunks with NO policies, which means:
+-- We enable RLS with NO policies on every table, which means:
 --   - Server (Secret key)        → full access (bypasses RLS)
 --   - Browser (Publishable key)  → zero access (no policy = deny)
 --
--- This locks down ingestion-only tables so a leaked publishable key can't
--- exfiltrate the corpus.
+-- This locks down the ingestion-only tables so a leaked publishable key
+-- can't exfiltrate the corpus, and keeps the rate-limit counters out of
+-- reach of the clients they are counting.
 
-alter table documents enable row level security;
-alter table chunks    enable row level security;
+alter table documents            enable row level security;
+alter table chunks               enable row level security;
+alter table rate_limit_counters  enable row level security;
 
--- (No policies on documents/chunks — intentional.)
+-- (No policies on these tables — intentional.)
 
 -- ============================================================================
 -- Future tables (auth + chat history) — placeholders, uncomment when ready
