@@ -10,6 +10,7 @@ export interface ChunkResult {
   date?: string;
   url?: string;
   soundcloud_url?: string;
+  page?: number;
   /**
    * Relevance score, display-only. Cosine similarity (0-1) from the vector
    * and title paths; a reciprocal-rank-fusion score (much smaller, ~0.01-0.05)
@@ -28,17 +29,31 @@ export interface ChunkResult {
  * Falls back to plain vector search when the hybrid RPC is missing, so
  * deploying this code before applying the schema degrades rather than breaks.
  */
-export async function searchByContent(query: string): Promise<ChunkResult[]> {
-  const embedding = await getEmbedding(query);
+export async function searchByContent(
+  query: string,
+  options?: { embedding?: number[]; throwOnError?: boolean; timeoutMs?: number }
+): Promise<ChunkResult[]> {
+  const embedding = options?.embedding ?? (await getEmbedding(query));
 
-  const { data, error } = await supabase.rpc("match_chunks_hybrid", {
+  let rpcCall = supabase.rpc("match_chunks_hybrid", {
     query_embedding: embedding,
     query_text: query,
     match_count: 15,
     per_document: 3,
   });
+  if (options?.timeoutMs !== undefined) {
+    rpcCall = rpcCall.abortSignal(AbortSignal.timeout(options.timeoutMs));
+  }
+
+  const { data, error } = await rpcCall;
 
   if (!error) return (data ?? []).map(mapRow);
+
+  if (options?.throwOnError) {
+    throw new Error(
+      `Supabase hybrid retrieval error (${error.code || "no-code"}): ${error.message}`
+    );
+  }
 
   if (isMissingFunction(error)) {
     console.warn(
@@ -193,6 +208,7 @@ function mapRow(row: Record<string, unknown>): ChunkResult {
     date: (row.date as string | null) ?? undefined,
     url: (row.url as string | null) ?? undefined,
     soundcloud_url: (row.soundcloud_url as string | null) ?? undefined,
+    page: (row.page as number | null) ?? undefined,
     similarity: row.similarity as number,
   };
 }

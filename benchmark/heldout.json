@@ -1,0 +1,29 @@
+[
+  {"bucket": "A: exact-title", "origin": "authored", "query": "Elohim the Archetype", "truth": ["Elohim the Archetype"]},
+  {"bucket": "A: exact-title", "origin": "authored", "query": "Altar of Incense is Yahshua", "truth": ["Altar of Incense is Yahshua"]},
+  {"bucket": "A: exact-title", "origin": "authored", "query": "Cosmogony to Eschatology", "truth": ["Cosmogony to Eschatology"]},
+  {"bucket": "A: exact-title", "origin": "authored", "query": "Debate with the Church of Christ", "truth": ["Debate with the Church of Christ"]},
+  {"bucket": "A: exact-title", "origin": "authored", "query": "You are an Epistle", "truth": ["You are an Epistle"]},
+
+  {"bucket": "B: paraphrase/typo", "origin": "authored", "query": "elohim book nervous system", "truth": ["Elohim the Archetype"]},
+  {"bucket": "B: paraphrase/typo", "origin": "authored", "query": "adamic vs edenic transgression", "truth": ["Adamic Transgression Corrected to Edenic Transgression"]},
+  {"bucket": "B: paraphrase/typo", "origin": "authored", "query": "matthew 5 fulfillment", "truth": ["Fulfillment of Matthew 5"]},
+  {"bucket": "B: paraphrase/typo", "origin": "authored", "query": "yahwehs new year passover", "truth": ["Yahweh's New Year with the Passover"]},
+  {"bucket": "B: paraphrase/typo", "origin": "authored", "query": "christendom reuniting", "truth": ["Spirit in You: Christendoom Reuniting"]},
+
+  {
+    "bucket": "C: conceptual",
+    "origin": "user",
+    "query": "what does dr. kinley say about ministering spirits in volume I of the archetype?",
+    "truth": ["Elohim the Archetype"],
+    "expectedPages": {
+      "doc": "Elohim the Archetype",
+      "pdf": [52],
+      "printed": ["Volume I p.28"]
+    }
+  },
+  {"bucket": "C: conceptual", "origin": "authored", "query": "what does the textbook say about the migratory pattern", "truth": ["Elohim the Archetype"]},
+  {"bucket": "C: conceptual", "origin": "authored", "query": "what is the difference between love and lust", "truth": ["Love and Lust", "Everpresence of Yahweh (Lust not Love)"]},
+  {"bucket": "C: conceptual", "origin": "authored", "query": "what does dr kinley teach about false prophets", "truth": ["False Prophets and the True Gospel", "Erroneous Doctrine Preached from the Floor", "You Can Easily be Deceived"]},
+  {"bucket": "C: conceptual", "origin": "authored", "query": "what happens during the probationary period before judgment", "truth": ["Warning: Probationary Period, Then Flaming Vengeance", "Living in the Last Days"]}
+]
