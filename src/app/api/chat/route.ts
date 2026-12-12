@@ -23,7 +23,7 @@ import {
   clientKey,
   rateLimitResponse,
 } from "@/lib/rate-limit";
-import { flushTracing, isTracingEnabled } from "@/lib/tracing";
+import { flushTracing, getAiSdkTracer, isTracingEnabled } from "@/lib/tracing";
 
 const retrievalTools = {
   search_by_content: tool({
@@ -93,6 +93,7 @@ export async function POST(req: Request) {
   const conversationSummary = recentMessages.join("\n");
 
   const tracingEnabled = isTracingEnabled();
+  const aiTracer = tracingEnabled ? getAiSdkTracer() : undefined;
 
   return startActiveObservation(
     "chat-turn",
@@ -122,6 +123,7 @@ export async function POST(req: Request) {
           experimental_telemetry: {
             isEnabled: tracingEnabled,
             functionId: "query-planner",
+            ...(aiTracer ? { tracer: aiTracer } : {}),
           },
           system: `You are a query planner for an IDMR (Institute of Divine Metaphysical Research) knowledge base containing lecture transcripts and the textbook "Elohim the Archetype (Original) Pattern of the Universe."
 
@@ -254,6 +256,7 @@ ${context}`;
           experimental_telemetry: {
             isEnabled: tracingEnabled,
             functionId: "answer-generator",
+            ...(aiTracer ? { tracer: aiTracer } : {}),
           },
           onFinish: ({ text, finishReason, usage }) => {
             rootSpan.update({
