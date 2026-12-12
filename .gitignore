@@ -10,3 +10,6 @@ test-results/
 playwright-report/
 blob-report/
 .playwright/
+*.swp
+*.swo
+*~

@@ -70,17 +70,17 @@ Changes:
 
 ## Phase 3: GitHub Actions CI gate
 
-Add `.github/workflows/ci.yml` running on Node 22 on `pull_request` and pushes to `main`.
+Add `.github/workflows/ci.yml` running on Node 22 on `pull_request` (branches: `main`), `push` to `main`, and `workflow_dispatch`, with `timeout-minutes: 10` per job.
 
-- **Always-on checks (no secrets required, run on every PR including forks):**
+- **Always-on checks (`checks` job, no secrets required, safe on fork PRs):**
   - `npm run aliases:check`
   - `npm run test:pipeline`
   - `npm run test:resolve`
-  - `npx tsc --noEmit`
+  - `npx next typegen && npx tsc --noEmit`
   - `npm run test:e2e` (Playwright mocks `/api/chat`; runs on every PR so UI and rate-limit regressions are caught before merge)
-- **Live retrieval gate (runs only when secrets are available, same-repo PRs and `main`):**
+- **Live retrieval gate (`retrieval-eval` job, same-repo PRs, `main` pushes, and manual runs only):**
   - `npm run eval:retrieval` using `NEXT_PUBLIC_SUPABASE_URL` and `SUPABASE_SECRET_KEY`.
-  - **Secret protection:** `SUPABASE_SECRET_KEY` bypasses RLS (which is required because `supabase/schema.sql` enables RLS with zero policies on `documents` and `chunks`) and has write capability. The workflow must use only the `pull_request` trigger and **never** `pull_request_target`, so forked PRs cannot access repo secrets.
+  - **Secret protection:** `SUPABASE_SECRET_KEY` bypasses RLS (which is required because `supabase/schema.sql` enables RLS with zero policies on `documents` and `chunks`) and has write capability. The workflow uses only `pull_request` (never `pull_request_target`) and explicitly guards the job on same-repo PRs (`github.event.pull_request.head.repo.full_name == github.repository`), so forked PRs skip the secret-bearing job cleanly.
   - Zero OpenAI or Anthropic keys are stored for PR CI.
 
 ## Phase 4: Production Langfuse tracing
