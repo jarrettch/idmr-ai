@@ -1,7 +1,16 @@
+export const runtime = "nodejs";
 export const maxDuration = 60;
 
+import { after } from "next/server";
 import { anthropic } from "@ai-sdk/anthropic";
-import { type UIMessage, streamText, generateText, convertToModelMessages, tool } from "ai";
+import { startActiveObservation } from "@langfuse/tracing";
+import {
+  type UIMessage,
+  streamText,
+  generateText,
+  convertToModelMessages,
+  tool,
+} from "ai";
 import { z } from "zod";
 import {
   searchByContent,
@@ -14,6 +23,7 @@ import {
   clientKey,
   rateLimitResponse,
 } from "@/lib/rate-limit";
+import { flushTracing, isTracingEnabled } from "@/lib/tracing";
 
 const retrievalTools = {
   search_by_content: tool({
@@ -82,17 +92,38 @@ export async function POST(req: Request) {
   );
   const conversationSummary = recentMessages.join("\n");
 
-  // Step 1: Use a lightweight model to decide which retrieval tool(s) to call.
-  // Haiku 5.5 is ~10x cheaper per token than Haiku 4.5 ($0.10/$0.50 vs
-  // $1/$5 per MTok) and this call runs on every request. It also has adaptive
-  // thinking ON by default, which a routing decision does not need, so effort
-  // is pinned low. Do NOT add a `thinking` option here: this provider version
-  // only models the old enabled/disabled shape, and a thinking budget is
-  // rejected with a 400 on Haiku 5.5.
-  const plannerResult = await generateText({
-    model: anthropic("claude-haiku-5-5"),
-    providerOptions: { anthropic: { effort: "low" } },
-    system: `You are a query planner for an IDMR (Institute of Divine Metaphysical Research) knowledge base containing lecture transcripts and the textbook "Elohim the Archetype (Original) Pattern of the Universe."
+  const tracingEnabled = isTracingEnabled();
+
+  return startActiveObservation(
+    "chat-turn",
+    async (rootSpan) => {
+      rootSpan.update({
+        input: { query: queryText, messageCount: messages.length },
+      });
+
+      let rootEnded = false;
+      const endRootOnce = () => {
+        if (rootEnded) return;
+        rootEnded = true;
+        rootSpan.end();
+      };
+
+      try {
+        // Step 1: Use a lightweight model to decide which retrieval tool(s) to call.
+        // Haiku 5.5 is ~10x cheaper per token than Haiku 4.5 ($0.10/$0.50 vs
+        // $1/$5 per MTok) and this call runs on every request. It also has adaptive
+        // thinking ON by default, which a routing decision does not need, so effort
+        // is pinned low. Do NOT add a `thinking` option here: this provider version
+        // only models the old enabled/disabled shape, and a thinking budget is
+        // rejected with a 400 on Haiku 5.5.
+        const plannerResult = await generateText({
+          model: anthropic("claude-haiku-5-5"),
+          providerOptions: { anthropic: { effort: "low" } },
+          experimental_telemetry: {
+            isEnabled: tracingEnabled,
+            functionId: "query-planner",
+          },
+          system: `You are a query planner for an IDMR (Institute of Divine Metaphysical Research) knowledge base containing lecture transcripts and the textbook "Elohim the Archetype (Original) Pattern of the Universe."
 
 Given the user's question and recent conversation context, decide which search tool(s) to call. You MUST call at least one tool.
 
@@ -106,60 +137,88 @@ Guidelines:
 
 Recent conversation:
 ${conversationSummary}`,
-    prompt: queryText,
-    tools: retrievalTools,
-  });
+          prompt: queryText,
+          tools: retrievalTools,
+        });
 
-  // Step 2: Execute the tool calls and collect results
-  let allChunks: ChunkResult[] = [];
+        // Step 2: Execute the tool calls and collect results
+        const allChunks = await startActiveObservation(
+          "retrieval",
+          async (retrievalSpan) => {
+            const plannedCalls = plannerResult.toolCalls.map((call) => ({
+              tool: call.toolName,
+              input: call.input as Record<string, string>,
+            }));
+            retrievalSpan.update({ input: { query: queryText, plannedCalls } });
 
-  for (const call of plannerResult.toolCalls) {
-    let results: ChunkResult[] = [];
-    const input = call.input as Record<string, string>;
-    switch (call.toolName) {
-      case "search_by_content":
-        results = await searchByContent(input.query);
-        break;
-      case "search_by_title":
-        results = await searchByTitle(input.title);
-        break;
-      case "search_within_document":
-        results = await searchWithinDocument(input.query, input.title);
-        break;
-    }
-    allChunks = allChunks.concat(results);
-  }
+            let collected: ChunkResult[] = [];
+            for (const call of plannerResult.toolCalls) {
+              let results: ChunkResult[] = [];
+              const input = call.input as Record<string, string>;
+              switch (call.toolName) {
+                case "search_by_content":
+                  results = await searchByContent(input.query);
+                  break;
+                case "search_by_title":
+                  results = await searchByTitle(input.title);
+                  break;
+                case "search_within_document":
+                  results = await searchWithinDocument(
+                    input.query,
+                    input.title
+                  );
+                  break;
+              }
+              collected = collected.concat(results);
+            }
 
-  // Fallback: if planner didn't call any tools, do a general search
-  if (allChunks.length === 0) {
-    allChunks = await searchByContent(queryText);
-  }
+            // Fallback: if planner didn't call any tools, do a general search
+            const fallbackUsed = collected.length === 0;
+            if (fallbackUsed) {
+              collected = await searchByContent(queryText);
+            }
 
-  // Dedupe chunks that appear in multiple tool results
-  const seen = new Set<string>();
-  allChunks = allChunks.filter((c) => {
-    const key = `${c.title}::${c.source}::${c.content.slice(0, 100)}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+            // Dedupe chunks that appear in multiple tool results
+            const seen = new Set<string>();
+            const deduped = collected.filter((c) => {
+              const key = `${c.title}::${c.source}::${c.content.slice(0, 100)}`;
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            });
 
-  // Step 3: Format context and stream the answer
-  const context = allChunks
-    .map((c, i) => {
-      const sourceInfo = `[Source ${i + 1}] "${c.title}"${c.speaker ? ` by ${c.speaker}` : ""}${c.date ? ` (${c.date})` : ""}`;
-      // Only include URL for transcripts (textbook is not hosted on idmr.net)
-      const urlInfo = c.source === "transcript" && c.url ? `\nURL: ${c.url}` : "";
-      // ~10 transcripts have a SoundCloud recording of the lecture
-      const soundcloudInfo =
-        c.source === "transcript" && c.soundcloud_url
-          ? `\nSoundCloud: ${c.soundcloud_url}`
-          : "";
-      return `${sourceInfo}${urlInfo}${soundcloudInfo}\n${c.content}`;
-    })
-    .join("\n\n---\n\n");
+            const distinctTitles = [...new Set(deduped.map((c) => c.title))];
+            retrievalSpan.update({
+              output: {
+                chunkCount: deduped.length,
+                distinctDocCount: distinctTitles.length,
+                distinctTitles: distinctTitles.slice(0, 10),
+                fallbackUsed,
+              },
+            });
 
-  const systemPrompt = `You are a knowledgeable assistant specializing in IDMR (Institute of Divine Metaphysical Research) teachings, founded by Dr. Henry Clifford Kinley.
+            return deduped;
+          },
+          { asType: "retriever" }
+        );
+
+        // Step 3: Format context and stream the answer
+        const context = allChunks
+          .map((c, i) => {
+            const sourceInfo = `[Source ${i + 1}] "${c.title}"${c.speaker ? ` by ${c.speaker}` : ""}${c.date ? ` (${c.date})` : ""}`;
+            // Only include URL for transcripts (textbook is not hosted on idmr.net)
+            const urlInfo =
+              c.source === "transcript" && c.url ? `\nURL: ${c.url}` : "";
+            // ~10 transcripts have a SoundCloud recording of the lecture
+            const soundcloudInfo =
+              c.source === "transcript" && c.soundcloud_url
+                ? `\nSoundCloud: ${c.soundcloud_url}`
+                : "";
+            return `${sourceInfo}${urlInfo}${soundcloudInfo}\n${c.content}`;
+          })
+          .join("\n\n---\n\n");
+
+        const systemPrompt = `You are a knowledgeable assistant specializing in IDMR (Institute of Divine Metaphysical Research) teachings, founded by Dr. Henry Clifford Kinley.
 
 ## Your Knowledge Base
 You have access to:
@@ -182,17 +241,52 @@ You have access to:
 Retrieved sources:
 ${context}`;
 
-  const modelMessages = await convertToModelMessages(messages);
+        const modelMessages = await convertToModelMessages(messages);
 
-  // Sonnet 5.5 is both newer and cheaper than Sonnet 4.6 ($2/$10 vs $3/$15
-  // per MTok). It rejects `temperature`/`top_p` and a disabled `thinking`,
-  // none of which are set here, and it rejects a forced `tool_choice` — the
-  // planner steers tool use from its prompt instead, so that stays safe.
-  const result = streamText({
-    model: anthropic("claude-sonnet-5-5"),
-    system: systemPrompt,
-    messages: modelMessages,
-  });
+        // Sonnet 5.5 is both newer and cheaper than Sonnet 4.6 ($2/$10 vs $3/$15
+        // per MTok). It rejects `temperature`/`top_p` and a disabled `thinking`,
+        // none of which are set here, and it rejects a forced `tool_choice` — the
+        // planner steers tool use from its prompt instead, so that stays safe.
+        const result = streamText({
+          model: anthropic("claude-sonnet-5-5"),
+          system: systemPrompt,
+          messages: modelMessages,
+          experimental_telemetry: {
+            isEnabled: tracingEnabled,
+            functionId: "answer-generator",
+          },
+          onFinish: ({ text, finishReason, usage }) => {
+            rootSpan.update({
+              output: { text, finishReason, usage },
+            });
+            endRootOnce();
+          },
+          onError: ({ error }) => {
+            rootSpan.update({
+              level: "ERROR",
+              statusMessage:
+                error instanceof Error ? error.message : String(error),
+            });
+            endRootOnce();
+          },
+        });
 
-  return result.toUIMessageStreamResponse();
+        after(async () => {
+          endRootOnce();
+          await flushTracing();
+        });
+
+        return result.toUIMessageStreamResponse();
+      } catch (err) {
+        rootSpan.update({
+          level: "ERROR",
+          statusMessage: err instanceof Error ? err.message : String(err),
+        });
+        endRootOnce();
+        await flushTracing();
+        throw err;
+      }
+    },
+    { endOnExit: false }
+  );
 }
