@@ -39,6 +39,15 @@ OPENAI_API_KEY=
 ANTHROPIC_API_KEY=
 ```
 
+To run chat planning and answer generation on Google Gemini (AI Studio) instead of Anthropic, set `LLM_PROVIDER=google` and supply `GEMINI_API_KEY` (or `GOOGLE_GENERATIVE_AI_API_KEY`). Embeddings still use `OPENAI_API_KEY`. Defaults are `claude-haiku-5-5` / `claude-sonnet-5-5` for Anthropic and `gemini-3.5-flash-lite` / `gemini-3.8-flash` for Google, overridable via `PLANNER_MODEL` and `GENERATOR_MODEL`.
+
+```dotenv
+LLM_PROVIDER=anthropic
+GEMINI_API_KEY=
+PLANNER_MODEL=
+GENERATOR_MODEL=
+```
+
 Optional environment variables, useful when a deployment needs different caps. Each defaults to the value shown, and `0` disables that cap.
 
 ```dotenv

@@ -2,7 +2,6 @@ export const runtime = "nodejs";
 export const maxDuration = 60;
 
 import { after } from "next/server";
-import { anthropic } from "@ai-sdk/anthropic";
 import { startActiveObservation } from "@langfuse/tracing";
 import {
   type UIMessage,
@@ -12,6 +11,10 @@ import {
   tool,
 } from "ai";
 import { z } from "zod";
+import {
+  getGeneratorModelConfig,
+  getPlannerModelConfig,
+} from "@/lib/models";
 import {
   searchByContent,
   searchByTitle,
@@ -111,15 +114,10 @@ export async function POST(req: Request) {
 
       try {
         // Step 1: Use a lightweight model to decide which retrieval tool(s) to call.
-        // Haiku 5.5 is ~10x cheaper per token than Haiku 4.5 ($0.10/$0.50 vs
-        // $1/$5 per MTok) and this call runs on every request. It also has adaptive
-        // thinking ON by default, which a routing decision does not need, so effort
-        // is pinned low. Do NOT add a `thinking` option here: this provider version
-        // only models the old enabled/disabled shape, and a thinking budget is
-        // rejected with a 400 on Haiku 5.5.
+        const planner = getPlannerModelConfig();
         const plannerResult = await generateText({
-          model: anthropic("claude-haiku-5-5"),
-          providerOptions: { anthropic: { effort: "low" } },
+          model: planner.model,
+          providerOptions: planner.providerOptions,
           experimental_telemetry: {
             isEnabled: tracingEnabled,
             functionId: "query-planner",
@@ -245,12 +243,11 @@ ${context}`;
 
         const modelMessages = await convertToModelMessages(messages);
 
-        // Sonnet 5.5 is both newer and cheaper than Sonnet 4.6 ($2/$10 vs $3/$15
-        // per MTok). It rejects `temperature`/`top_p` and a disabled `thinking`,
-        // none of which are set here, and it rejects a forced `tool_choice` — the
-        // planner steers tool use from its prompt instead, so that stays safe.
+        // Step 3: Stream the grounded answer from the configured generator model.
+        const generator = getGeneratorModelConfig();
         const result = streamText({
-          model: anthropic("claude-sonnet-5-5"),
+          model: generator.model,
+          providerOptions: generator.providerOptions,
           system: systemPrompt,
           messages: modelMessages,
           experimental_telemetry: {

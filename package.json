@@ -21,6 +21,7 @@
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.29",
+    "@ai-sdk/google": "^3.0.155",
     "@ai-sdk/openai": "^3.0.21",
     "@ai-sdk/react": "^3.0.61",
     "@langfuse/otel": "^6.2.0",
