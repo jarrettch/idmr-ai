@@ -73,11 +73,11 @@ Changes:
 Add `.github/workflows/ci.yml` running on Node 22 on `pull_request` (branches: `main`), `push` to `main`, and `workflow_dispatch`, with `timeout-minutes: 10` per job.
 
 - **Always-on checks (`checks` job, no secrets required, safe on fork PRs):**
-  - `npm run aliases:check`
   - `npm run test:pipeline`
   - `npm run test:resolve`
   - `npx next typegen && npx tsc --noEmit`
   - `npm run test:e2e` (Playwright mocks `/api/chat`; runs on every PR so UI and rate-limit regressions are caught before merge)
+  - Note: `npm run aliases:check` reads gitignored `data/raw/`, so it runs locally only.
 - **Live retrieval gate (`retrieval-eval` job, same-repo PRs, `main` pushes, and manual runs only):**
   - `npm run eval:retrieval` using `NEXT_PUBLIC_SUPABASE_URL` and `SUPABASE_SECRET_KEY`.
   - **Secret protection:** `SUPABASE_SECRET_KEY` bypasses RLS (which is required because `supabase/schema.sql` enables RLS with zero policies on `documents` and `chunks`) and has write capability. The workflow uses only `pull_request` (never `pull_request_target`) and explicitly guards the job on same-repo PRs (`github.event.pull_request.head.repo.full_name == github.repository`), so forked PRs skip the secret-bearing job cleanly.

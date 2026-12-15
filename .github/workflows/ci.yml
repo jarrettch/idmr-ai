@@ -30,7 +30,7 @@ jobs:
           cache: npm
 
       - run: npm ci
-      - run: npm run aliases:check
+      # aliases:check reads gitignored data/raw/, so it runs locally only.
       - run: npm run test:pipeline
       - run: npm run test:resolve
       - run: npx next typegen
