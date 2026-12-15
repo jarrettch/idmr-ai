@@ -50,6 +50,14 @@ RATE_LIMIT_SALT=
 
 Client addresses are hashed with `RATE_LIMIT_SALT` before they are used as counter keys, so no raw address is stored. Unset, the salt falls back to the Supabase secret.
 
+Optional observability variables for Langfuse OpenTelemetry tracing (no-op when unset; `LANGFUSE_BASE_URL` must match your Langfuse cloud region, e.g. `https://us.cloud.langfuse.com` or `https://cloud.langfuse.com`):
+
+```dotenv
+LANGFUSE_PUBLIC_KEY=
+LANGFUSE_SECRET_KEY=
+LANGFUSE_BASE_URL=
+```
+
 Keep the Supabase secret and API keys server-side. The raw corpus and database contents are stored separately. To seed your own database, supply transcript JSON files in `data/raw/` with `title`, `speaker`, `date`, `url`, and `content` fields. Put a JSON array of `{ "page": 1, "content": "…" }` objects in `data/pdf_raw/textbook.json`. [Chunking script](scripts/chunk.ts)
 
 ```sh

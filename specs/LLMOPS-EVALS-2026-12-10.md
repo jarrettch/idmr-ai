@@ -89,11 +89,11 @@ Instrument `src/app/api/chat/route.ts` with OpenTelemetry exporting to Langfuse'
 
 Changes:
 
-1. **Dependencies:** `@langfuse/otel`, `@opentelemetry/sdk-node` (verify exact compatibility with `ai@6.0.59` during install).
+1. **Dependencies:** `@langfuse/otel`, `@langfuse/tracing`, `@opentelemetry/sdk-trace-node@2.12.1`, `@opentelemetry/api@1.9.0` (`NodeTracerProvider` avoids heavy auto-instrumentations and matches `ai@6.0.59`'s `@opentelemetry/api@1.9.0` peer range without `--legacy-peer-deps`).
 2. **Environment variables (optional; tracing is a no-op when unset):**
    `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` (must match the chosen Langfuse cloud region, US vs. EU).
-3. **`src/instrumentation.ts`:**
-   Initialize `NodeSDK` with `LangfuseSpanProcessor` only when Langfuse env vars are present, and export `langfuseSpanProcessor`.
+3. **`src/lib/tracing.ts` and `src/instrumentation.ts`:**
+   `src/instrumentation.ts` calls `initTracing()` when `NEXT_RUNTIME === "nodejs"`. `src/lib/tracing.ts` stores the singleton `LangfuseSpanProcessor` on `globalThis` so `instrumentation.ts` and route handlers share one instance across Next.js chunks and dev reloads, and stays a no-op when Langfuse keys are unset.
 4. **Trace structure in `src/app/api/chat/route.ts`:**
    Group each `POST /api/chat` turn under one parent span containing:
    - `planner` span (`generateText` on `claude-haiku-5-5` with `experimental_telemetry`)
