@@ -9,6 +9,7 @@
     "chunk": "tsx scripts/chunk.ts",
     "embed": "tsx scripts/embed.ts",
     "soundcloud": "tsx scripts/populate-soundcloud.ts",
+    "metadata:update": "tsx scripts/update-metadata.ts",
     "aliases": "tsx scripts/build-aliases.ts",
     "aliases:check": "tsx scripts/build-aliases.ts --check",
     "preview:strip": "tsx scripts/preview-strip.ts",

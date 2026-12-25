@@ -6,6 +6,18 @@ import {
 import { buildTranscriptAliasEntry } from "./build-aliases";
 import { chunkTranscript } from "./chunk";
 import { shouldIncludeDocument } from "./document-policy";
+import {
+  extractHeaderRegion,
+  extractTranscriptMetadata,
+  parseHeaderDate,
+  parseHeaderSpeaker,
+} from "./extract-metadata";
+import {
+  parseUpdateArgs,
+  planMetadataRollback,
+  planMetadataUpdates,
+  renderRollbackSql,
+} from "./update-metadata";
 import { planTailTrims, planFullSnapshot } from "./reconcile";
 import { resolveDocumentTitle } from "../src/lib/resolve-document";
 import {
@@ -411,6 +423,281 @@ checks.push({
   },
   detail:
     "the AI SDK surfaces a non-OK body as error.message, so it must be plain text",
+});
+
+checks.push({
+  name: "extractTranscriptMetadata normalizes explicit Kinley variants and dates from headers",
+  run: () => {
+    const cases: Array<{
+      title: string;
+      content: string;
+      speaker: string | null;
+      date: string | null;
+    }> = [
+      {
+        title: "Day of the Lord",
+        content:
+          "1) SPRING, 1964: THE DAY OF THE LORD by Dr.Henry Clifford Kinley Los Angeles, California recorded by Dr. Carl F Gross on reel to reel recorder",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "Spring 1964",
+      },
+      {
+        title: "Old and New Covenant",
+        content:
+          "10) MARCH, 1968: OLD AND NEW COVENANT by Henry Clifford Kinley Los Angeles, California Recorder by Dr. Carl F. Gross on reel-to-reel recorder",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "March 1968",
+      },
+      {
+        title: "1958 Video",
+        content:
+          "1) 1958 VIDEO SPEAKER: DR.H. C.KINLEY , DEAN, IDMR READER: DR. CARL GROSS TYPE: START 9-28-1993 APPROVED BY: L GREER DATE: 10-12-1993 DR.KINLEY : Now...",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "1958",
+      },
+      {
+        title: "Church is the Body of Yahshua",
+        content:
+          "PLEASE NOTE Black Dr. Kinley Transcript Book ... THE FOLLOWING IS THE TRANSCRIPT OF THE COMPLETE CLASS SESSION: 12) JULY 24,1971: 71 CONVENTION : THE CHURCH IS THE BODY OF YAHSHUA by Dr. Henry Clifford Kinley Beverly Hills Hilton",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "July 24, 1971",
+      },
+      {
+        title: "Come Out of Babylon",
+        content:
+          "10) 1966/1967: COME OUT OF BABYLON by Dr. Henry Clifford Kinley recorded by Dr. Carl F. Gross",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "1966 or 1967",
+      },
+      {
+        title: "Creation by Yahshua",
+        content:
+          "21) LATE 1971, EARLY 1972: CREATION BY YAHSHUA by Dr. Henry Clifford Kinley Late 1971 or early 1972 Los Angeles",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "Late 1971 or early 1972",
+      },
+      {
+        title: "Day of Yahweh: Spirit, Soul, Body",
+        content:
+          "3) EARLY 60’S THE DAY OF THE YAHWEH: by Dr. Henry C. Kinley early 60’s Springfield, Ohio",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "Early 1960s",
+      },
+      {
+        title: "Intercession: Rightly Dividing the Word of Truth",
+        content:
+          "19) 1966 – 1968 : INTERCESSION; RIGHTLY DIVIDING THE WORD OF TRUTH by Dr. Henry Clifford Kinley audio recording received from Lamar Greer",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "1966\u20131968",
+      },
+      {
+        title: "Mystery of Iniquity: Man is Ignorant of Purpose (Mark of the Beast; Jealousy)",
+        content:
+          "21) MAY 5 or 12,1968: MYSTERY OF INIQUITY by Dr. Henry Clifford Kinley Los Angeles",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "May 5 or 12, 1968",
+      },
+      {
+        title: "Truth Through Dr. Kinley's Vision",
+        content:
+          "32) A SUNDAY MORNING IN 1974/1975: TRUTH THROUGH DR. KINLEY’S VISION by Dr. Henry Clifford Kinley recorded by Dr. Carl F. Gross",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "1974 or 1975",
+      },
+      {
+        title: "Two Exoduses Before the Genesis",
+        content:
+          "23) AFTERNOON SESSION OF A CONVENTION: TWO EXODUSES BEFORE THE GENESIS by Dr. Henry Clifford Kinley audio cassette recording received from Lamar Greer Catalog#: 69 EX",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: null,
+      },
+      {
+        title: "Understanding the Pattern in its Real Terms",
+        content:
+          "11) 6/67: UNDERSTANDING THE PATTERN IN IT’S REAL TERMS by Dr. Henry Clifford Kinley June, 1967 (Sunday morning class) Los Angeles",
+        speaker: "Dr. Henry Clifford Kinley",
+        date: "June 1967",
+      },
+    ];
+
+    return cases.every((tc) => {
+      const got = extractTranscriptMetadata(tc.title, tc.content);
+      return got.speaker === tc.speaker && got.date === tc.date;
+    });
+  },
+  detail:
+    "explicit Kinley headers, approval-date traps, errata preambles, and approximate dates must normalize cleanly",
+});
+
+checks.push({
+  name: "raw header parser never infers speaker from recorder, location, attendance, or body prose",
+  run: () => {
+    const recorderOnly = extractHeaderRegion(
+      "9) 1967: SAMPLE LECTURE Los Angeles recorded by Dr. Carl F. Gross on reel recorder"
+    );
+    const locationAndPresent = extractHeaderRegion(
+      "23) DECEMBER 25, 1973: CARNAL MIND DEFINED CATALOG NUMBER: 73.1225 DATE: Christmas Day, December 25, 1973 LOCATION: Dr. Kinley’s apartment, 3407 West 21st Street PRESENT ON TAPE: Dr. Henry C. Kinley, Dr. Sandra Giragosian"
+    );
+    const bodyProse = extractHeaderRegion(
+      "19) FEBRUARY 21, 1971: LOVE AND LUST Printed by Los Angeles Public Relations. Dr. Kinley : Thank you ever so much. Now Dr. Mathess, now, he preached."
+    );
+    const conflictDate = extractHeaderRegion(
+      "2) DECEMBER 6, 1958: MINISTERS’ MEETING by Dr. Henry Clifford Kinley December 7, 1958 Los Angeles"
+    );
+
+    return (
+      parseHeaderSpeaker(recorderOnly) === null &&
+      parseHeaderSpeaker(locationAndPresent) === null &&
+      parseHeaderSpeaker(bodyProse) === null &&
+      parseHeaderDate(conflictDate) === null
+    );
+  },
+  detail:
+    "unattributed headers and conflicting header dates must return null without an explicit override",
+});
+
+checks.push({
+  name: "reviewed overrides resolve ambiguous/owner-confirmed cases and chunkTranscript ignores bad raw metadata",
+  run: () => {
+    const debate = extractTranscriptMetadata(
+      "Debate with the Church of Christ",
+      "3) DECEMBER 9, 10, 1963: DEBATE WITH THE CHURCH OF CHRIST DISPUTANTS: RN HOGAN AND DR. HENRY C. KINLEY recorded by Dr. Carl F. Gross"
+    );
+    const ministers = extractTranscriptMetadata(
+      "1958 Ministers Meeting Before First Class in Los Angeles (December 6, 1958)",
+      "2) DECEMBER 6, 1958: MINISTERS’ MEETING by Dr. Henry Clifford Kinley December 7, 1958 Los Angeles"
+    );
+    const spiritual = extractTranscriptMetadata(
+      "Spiritual Covenant by Faith",
+      "7) * 19 66: SPIRITUAL COVENANT BY FAITH * by Henry Clifford Kinley Los Angeles recorded by Dr. Carl F. Gross"
+    );
+    const chunks = chunkTranscript({
+      title: "Love and Lust",
+      speaker: "much. Now Dr. Mathess, now, he preached.",
+      date: "DATE: garbage",
+      url: "https://idmr.net/love-and-lust",
+      content:
+        "19) FEBRUARY 21, 1971: LOVE AND LUST Printed by Los Angeles Public Relations. Dr. Kinley : Thank you ever so much for coming tonight to hear this lecture.",
+    });
+
+    return (
+      debate.speaker === "Dr. Henry Clifford Kinley and R.N. Hogan" &&
+      debate.date === "December 9-10, 1963" &&
+      ministers.speaker === "Dr. Henry Clifford Kinley" &&
+      ministers.date === "December 6, 1958" &&
+      spiritual.speaker === "Dr. Henry Clifford Kinley" &&
+      spiritual.date === "1966" &&
+      chunks.length > 0 &&
+      chunks[0].speaker === "Dr. Henry Clifford Kinley" &&
+      chunks[0].date === "February 21, 1971"
+    );
+  },
+  detail:
+    "overrides must apply deterministically and chunkTranscript must not pass through scraped speaker/date garbage",
+});
+
+checks.push({
+  name: "planMetadataUpdates enforces exact title count/match and rollback restores prior values",
+  run: () => {
+    const targets = [
+      { title: "Lecture A", speaker: "Dr. Henry Clifford Kinley", date: "1966" },
+      { title: "Lecture B", speaker: "Multiple speakers", date: "July 15, 1967" },
+    ];
+    const dbRows = [
+      { id: 10, source: "transcript" as const, title: "Lecture A", speaker: "by Dr. Carl", date: null },
+      { id: 11, source: "transcript" as const, title: "Lecture B", speaker: "Multiple speakers", date: "July 15, 1967" },
+    ];
+
+    const plan = planMetadataUpdates(targets, dbRows, {
+      expectedCount: 2,
+      validateOverrides: false,
+    });
+    if (plan.matchedCount !== 2 || plan.changes.length !== 1 || plan.unchangedCount !== 1) {
+      return false;
+    }
+
+    let abortedOnCount = false;
+    try {
+      planMetadataUpdates(targets, dbRows, { expectedCount: 98, validateOverrides: false });
+    } catch {
+      abortedOnCount = true;
+    }
+
+    let abortedOnMismatch = false;
+    try {
+      planMetadataUpdates(
+        targets,
+        [dbRows[0], { ...dbRows[1], title: "Lecture C" }],
+        { expectedCount: 2, validateOverrides: false }
+      );
+    } catch {
+      abortedOnMismatch = true;
+    }
+
+    const backup = { createdAt: "2026-12-24T00:00:00.000Z", expectedCount: 2, rows: dbRows };
+    const afterUpdate = [
+      { ...dbRows[0], speaker: "Dr. Henry Clifford Kinley", date: "1966" },
+      dbRows[1],
+    ];
+    const rollbackPlan = planMetadataRollback(backup, afterUpdate);
+    const sql = renderRollbackSql(backup);
+
+    return (
+      abortedOnCount &&
+      abortedOnMismatch &&
+      rollbackPlan.changes.length === 1 &&
+      rollbackPlan.changes[0].nextSpeaker === "by Dr. Carl" &&
+      rollbackPlan.changes[0].nextDate === null &&
+      sql.includes("BEGIN;") &&
+      sql.includes("WHERE id = 10 AND source = 'transcript' AND title = 'Lecture A';") &&
+      sql.includes("COMMIT;")
+    );
+  },
+  detail:
+    "metadata updater must abort on count/title mismatches and produce an exact rollback plan and SQL",
+});
+
+checks.push({
+  name: "parseUpdateArgs rejects --rollback with missing path or another flag",
+  run: () => {
+    const def = parseUpdateArgs([]);
+    const withApply = parseUpdateArgs(["--apply"]);
+    const rbDry = parseUpdateArgs(["--rollback", "data/backups/snap.json"]);
+    const rbApply = parseUpdateArgs([
+      "--rollback",
+      "data/backups/snap.json",
+      "--apply",
+    ]);
+
+    const badCases = [
+      ["--rollback"],
+      ["--rollback", "--apply"],
+      ["--rollback", "-f"],
+      ["--rollback", "   "],
+    ];
+    const allRejected = badCases.every((args) => {
+      try {
+        parseUpdateArgs(args);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+
+    return (
+      def.apply === false &&
+      def.rollbackPath === null &&
+      withApply.apply === true &&
+      withApply.rollbackPath === null &&
+      rbDry.apply === false &&
+      rbDry.rollbackPath === "data/backups/snap.json" &&
+      rbApply.apply === true &&
+      rbApply.rollbackPath === "data/backups/snap.json" &&
+      allRejected
+    );
+  },
+  detail:
+    "--rollback must never silently fall through to a forward update when its path argument is missing or followed by another flag",
 });
 
 let failed = 0;
