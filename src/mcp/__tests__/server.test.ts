@@ -5,8 +5,11 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createClient } from "@supabase/supabase-js";
 import {
+  createRetrieval,
   DocumentNotFoundError,
+  RetrievalTimeoutError,
   type ChunkResult,
   type DocumentLookupResult,
   type RetrievalClient,
@@ -23,6 +26,7 @@ import {
 } from "../env";
 import {
   FIND_LECTURE_DEFAULT_LIMIT,
+  FIND_LECTURE_MAX_OFFSET,
   MAX_QUERY_LENGTH,
   MAX_TITLE_REF_LENGTH,
   SEARCH_LECTURES_MAX_LIMIT,
@@ -333,6 +337,7 @@ describe("MCP server tools, validation, and output shape", () => {
         { name: "find_lecture", args: { title_or_ref: "x".repeat(MAX_TITLE_REF_LENGTH + 1) } },
         { name: "find_lecture", args: { title_or_ref: "Here I Am", limit: 41 } },
         { name: "find_lecture", args: { title_or_ref: "Here I Am", offset: -1 } },
+        { name: "find_lecture", args: { title_or_ref: "Here I Am", offset: FIND_LECTURE_MAX_OFFSET + 1 } },
         { name: "search_within_lecture", args: { lecture_id: "", query: "test" } },
         { name: "search_within_lecture", args: { lecture_id: "Here I Am", query: "" } },
         { name: "search_within_lecture", args: { lecture_id: "Here I Am", query: "test", limit: SEARCH_WITHIN_MAX_LIMIT + 1 } },
@@ -532,6 +537,243 @@ describe("MCP server tools, validation, and output shape", () => {
       assert.equal(timeoutRes.isError, true);
       const timeoutText = (timeoutRes.content as Array<{ text: string }>)[0].text;
       assert.match(timeoutText, /timed out/i);
+    } finally {
+      await ctx.close();
+    }
+  });
+});
+
+function makeAbortableHangingFetch(): typeof fetch {
+  return (_input, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) {
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      signal?.addEventListener(
+        "abort",
+        () => reject(signal.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true }
+      );
+    });
+}
+
+describe("createRetrieval timeout propagation and PGRST103 through McpServer", () => {
+  const jwt = makeJwt({
+    role: "mcp_readonly",
+    exp: Math.floor(Date.now() / 1000) + 3600,
+  });
+
+  it("propagates Supabase RPC and query timeouts through createRetrieval into clean MCP timeout errors", async () => {
+    const supabase = createClient(
+      "https://example.supabase.co",
+      "sb_publishable_test",
+      {
+        accessToken: async () => jwt,
+        global: { fetch: makeAbortableHangingFetch() },
+      }
+    );
+
+    const loggedErrors: unknown[] = [];
+    const retrieval = createRetrieval(supabase, {
+      getEmbedding: async () => new Array(1536).fill(0),
+    });
+
+    const server = createMcpServer({
+      retrieval,
+      timeoutMs: 30,
+      onError: (_tool, err) => loggedErrors.push(err),
+    });
+    const client = new Client({ name: "timeout-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    try {
+      const searchRes = await client.callTool({
+        name: "search_lectures",
+        arguments: { query: "Woman at the Well" },
+      });
+      assert.equal(searchRes.isError, true);
+      assert.match(
+        (searchRes.content as Array<{ text: string }>)[0].text,
+        /timed out/i
+      );
+
+      const findRes = await client.callTool({
+        name: "find_lecture",
+        arguments: { title_or_ref: "Carnal Mind Defined" },
+      });
+      assert.equal(findRes.isError, true);
+      assert.match(
+        (findRes.content as Array<{ text: string }>)[0].text,
+        /timed out/i
+      );
+
+      const withinRes = await client.callTool({
+        name: "search_within_lecture",
+        arguments: { lecture_id: "Carnal Mind Defined", query: "mind" },
+      });
+      assert.equal(withinRes.isError, true);
+      assert.match(
+        (withinRes.content as Array<{ text: string }>)[0].text,
+        /timed out/i
+      );
+
+      assert.equal(loggedErrors.length, 3);
+      for (const err of loggedErrors) {
+        assert.ok(
+          err instanceof RetrievalTimeoutError,
+          `expected RetrievalTimeoutError, got ${String(err)}`
+        );
+        assert.ok(err.cause, "timeout error should preserve underlying cause");
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("propagates embedding timeouts through createRetrieval into clean MCP timeout errors", async () => {
+    const supabase = createClient(
+      "https://example.supabase.co",
+      "sb_publishable_test",
+      {
+        accessToken: async () => jwt,
+        global: {
+          fetch: async () =>
+            new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+        },
+      }
+    );
+
+    const loggedErrors: unknown[] = [];
+    const retrieval = createRetrieval(supabase, {
+      getEmbedding: (_text, opts) =>
+        new Promise<number[]>((_resolve, reject) => {
+          const signal = opts?.abortSignal;
+          assert.ok(signal, "createRetrieval must pass abortSignal to getEmbedding");
+          signal.addEventListener(
+            "abort",
+            () => reject(signal.reason ?? new DOMException("Aborted", "AbortError")),
+            { once: true }
+          );
+        }),
+    });
+
+    const server = createMcpServer({
+      retrieval,
+      timeoutMs: 30,
+      onError: (_tool, err) => loggedErrors.push(err),
+    });
+    const client = new Client({ name: "embed-timeout-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    try {
+      const res = await client.callTool({
+        name: "search_lectures",
+        arguments: { query: "Woman at the Well" },
+      });
+      assert.equal(res.isError, true);
+      assert.match((res.content as Array<{ text: string }>)[0].text, /timed out/i);
+      assert.equal(loggedErrors.length, 1);
+      assert.ok(loggedErrors[0] instanceof RetrievalTimeoutError);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("handles PGRST103 (offset past end) cleanly with status found, empty segments, exact total_chunks, and fixed summary", async () => {
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/rest/v1/documents")) {
+        return new Response(
+          JSON.stringify({
+            id: 42,
+            source: "transcript",
+            title: "Carnal Mind Defined",
+            speaker: "Dr. Henry C. Kinley",
+            date: "1971",
+            url: "https://idmr.net/transcripts/carnal-mind-defined",
+            soundcloud_url: null,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/vnd.pgrst.object+json" },
+          }
+        );
+      }
+
+      if (url.includes("/rest/v1/chunks") && method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: { "content-range": "*/12" },
+        });
+      }
+
+      if (url.includes("/rest/v1/chunks")) {
+        return new Response(
+          JSON.stringify({
+            code: "PGRST103",
+            details: "An offset of 205 was requested, but there are only 12 rows.",
+            hint: null,
+            message: "Requested range not satisfiable",
+          }),
+          {
+            status: 416,
+            headers: { "content-type": "application/json" },
+          }
+        );
+      }
+
+      return new Response("Not found", { status: 404 });
+    };
+
+    const supabase = createClient(
+      "https://example.supabase.co",
+      "sb_publishable_test",
+      {
+        accessToken: async () => jwt,
+        global: { fetch: mockFetch },
+      }
+    );
+
+    const retrieval = createRetrieval(supabase);
+    const ctx = await connectInMemory(retrieval);
+
+    try {
+      const res = await ctx.client.callTool({
+        name: "find_lecture",
+        arguments: { title_or_ref: "Carnal Mind Defined", offset: 205, limit: 8 },
+      });
+      assert.notEqual(res.isError, true);
+      const data = res.structuredContent as {
+        status: string;
+        lecture: { lecture_id: string } | null;
+        offset: number;
+        total_chunks: number;
+        has_more: boolean;
+        segments: unknown[];
+      };
+      assert.equal(data.status, "found");
+      assert.equal(data.lecture?.lecture_id, "Carnal Mind Defined");
+      assert.equal(data.offset, 205);
+      assert.equal(data.total_chunks, 12);
+      assert.equal(data.has_more, false);
+      assert.deepEqual(data.segments, []);
+
+      const summary = (res.content as Array<{ text: string }>)[0].text;
+      assert.match(summary, /0 segments at offset 205 of 12/);
+      assert.doesNotMatch(summary, /segments 0-205/);
     } finally {
       await ctx.close();
     }

@@ -61,6 +61,13 @@ export class DocumentNotFoundError extends Error {
   }
 }
 
+export class RetrievalTimeoutError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "TimeoutError";
+  }
+}
+
 export interface SearchByContentOptions {
   limit?: number;
   embedding?: number[];
@@ -72,6 +79,7 @@ export interface SearchByTitleOptions {
   limit?: number;
   offset?: number;
   throwOnError?: boolean;
+  timeoutMs?: number;
 }
 
 export interface SearchWithinDocumentOptions {
@@ -82,7 +90,10 @@ export interface SearchWithinDocumentOptions {
 }
 
 export interface RetrievalDeps {
-  getEmbedding?: (text: string) => Promise<number[]>;
+  getEmbedding?: (
+    text: string,
+    options?: { abortSignal?: AbortSignal }
+  ) => Promise<number[]>;
 }
 
 export interface RetrievalClient {
@@ -123,6 +134,64 @@ function isMissingFunction(error: { code?: string; message?: string }): boolean 
   );
 }
 
+/**
+ * PostgREST returns PGRST103 (HTTP 416) when `.range(offset, end)` starts at
+ * or past the end of the result set.
+ */
+function isRangeNotSatisfiable(error: {
+  code?: string;
+  message?: string;
+}): boolean {
+  return (
+    error.code === "PGRST103" ||
+    /requested range not satisfiable/i.test(error.message ?? "")
+  );
+}
+
+export function isTimeoutError(err: unknown): boolean {
+  if (err instanceof RetrievalTimeoutError) return true;
+  if (err instanceof Error) {
+    if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+    if ("cause" in err && err.cause !== undefined && err.cause !== err) {
+      if (isTimeoutError(err.cause)) return true;
+    }
+  }
+  if (typeof err === "object" && err !== null) {
+    const rec = err as { code?: unknown; message?: unknown; name?: unknown };
+    if (rec.name === "TimeoutError" || rec.name === "AbortError") return true;
+    const emptyCode = rec.code === undefined || rec.code === "";
+    if (
+      emptyCode &&
+      typeof rec.message === "string" &&
+      /^(TimeoutError|AbortError):/i.test(rec.message)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createTimeoutSignal(timeoutMs?: number): AbortSignal | undefined {
+  return timeoutMs !== undefined ? AbortSignal.timeout(timeoutMs) : undefined;
+}
+
+function wrapSupabaseError(
+  label: string,
+  error: { code?: string; message?: string },
+  signal?: AbortSignal
+): Error {
+  if (signal?.aborted || isTimeoutError(error)) {
+    return new RetrievalTimeoutError(
+      `${label} timed out: ${error.message ?? "request aborted"}`,
+      error
+    );
+  }
+  return new Error(
+    `${label} (${error.code || "no-code"}): ${error.message ?? "unknown error"}`,
+    { cause: error }
+  );
+}
+
 function mapDocRow(row: Record<string, unknown>): DocumentMetadata {
   return {
     title: row.title as string,
@@ -160,22 +229,40 @@ export function createRetrieval(
 ): RetrievalClient {
   const embed = deps?.getEmbedding ?? defaultGetEmbedding;
 
+  async function embedWithSignal(
+    text: string,
+    signal?: AbortSignal
+  ): Promise<number[]> {
+    try {
+      return await embed(text, signal ? { abortSignal: signal } : undefined);
+    } catch (err) {
+      if (signal?.aborted || isTimeoutError(err)) {
+        throw new RetrievalTimeoutError("Embedding request timed out", err);
+      }
+      throw err;
+    }
+  }
+
   async function searchByContentVector(
     embedding: number[],
     limit: number,
-    throwOnError?: boolean
+    throwOnError?: boolean,
+    signal?: AbortSignal
   ): Promise<ChunkResult[]> {
-    const { data, error } = await supabase.rpc("match_chunks", {
+    let rpcCall = supabase.rpc("match_chunks", {
       query_embedding: embedding,
       match_count: limit,
       match_threshold: 0.15,
     });
+    if (signal) {
+      rpcCall = rpcCall.abortSignal(signal);
+    }
+
+    const { data, error } = await rpcCall;
 
     if (error) {
       if (throwOnError) {
-        throw new Error(
-          `Supabase retrieval error (${error.code || "no-code"}): ${error.message}`
-        );
+        throw wrapSupabaseError("Supabase retrieval error", error, signal);
       }
       console.error("Supabase retrieval error:", error);
       return [];
@@ -189,7 +276,9 @@ export function createRetrieval(
     options?: SearchByContentOptions
   ): Promise<ChunkResult[]> {
     const limit = options?.limit ?? 15;
-    const embedding = options?.embedding ?? (await embed(query));
+    const signal = createTimeoutSignal(options?.timeoutMs);
+    const embedding =
+      options?.embedding ?? (await embedWithSignal(query, signal));
 
     let rpcCall = supabase.rpc("match_chunks_hybrid", {
       query_embedding: embedding,
@@ -197,8 +286,8 @@ export function createRetrieval(
       match_count: limit,
       per_document: 3,
     });
-    if (options?.timeoutMs !== undefined) {
-      rpcCall = rpcCall.abortSignal(AbortSignal.timeout(options.timeoutMs));
+    if (signal) {
+      rpcCall = rpcCall.abortSignal(signal);
     }
 
     const { data, error } = await rpcCall;
@@ -206,9 +295,7 @@ export function createRetrieval(
     if (!error) return (data ?? []).map(mapRow);
 
     if (options?.throwOnError) {
-      throw new Error(
-        `Supabase hybrid retrieval error (${error.code || "no-code"}): ${error.message}`
-      );
+      throw wrapSupabaseError("Supabase hybrid retrieval error", error, signal);
     }
 
     if (isMissingFunction(error)) {
@@ -216,7 +303,7 @@ export function createRetrieval(
         "match_chunks_hybrid not found — apply supabase/schema.sql. " +
           "Falling back to plain vector search."
       );
-      return searchByContentVector(embedding, limit, false);
+      return searchByContentVector(embedding, limit, false, signal);
     }
 
     console.error("Supabase hybrid retrieval error:", error);
@@ -227,24 +314,26 @@ export function createRetrieval(
     title: string,
     limit: number,
     offset: number,
-    throwOnError?: boolean
+    throwOnError?: boolean,
+    signal?: AbortSignal
   ): Promise<{
     document: DocumentMetadata;
     chunks: ChunkResult[];
     totalChunks: number;
   } | null> {
-    const { data: doc, error: docError } = await supabase
+    let docQuery = supabase
       .from("documents")
       .select("id, source, title, speaker, date, url, soundcloud_url")
       .eq("title", title)
-      .limit(1)
-      .maybeSingle();
+      .limit(1);
+    if (signal) {
+      docQuery = docQuery.abortSignal(signal);
+    }
+    const { data: doc, error: docError } = await docQuery.maybeSingle();
 
     if (docError) {
       if (throwOnError) {
-        throw new Error(
-          `Supabase documents lookup error (${docError.code || "no-code"}): ${docError.message}`
-        );
+        throw wrapSupabaseError("Supabase documents lookup error", docError, signal);
       }
       console.error("documents lookup error:", docError);
       return null;
@@ -252,25 +341,55 @@ export function createRetrieval(
 
     if (!doc) return null;
 
-    const { data, count, error } = await supabase
+    const document = mapDocRow(doc as Record<string, unknown>);
+
+    let chunkQuery = supabase
       .from("chunks")
       .select("content, page, chunk_index", { count: "exact" })
       .eq("document_id", doc.id)
       .order("page", { nullsFirst: true })
       .order("chunk_index", { ascending: true })
       .range(offset, offset + limit - 1);
+    if (signal) {
+      chunkQuery = chunkQuery.abortSignal(signal);
+    }
+    const { data, count, error } = await chunkQuery;
 
     if (error) {
+      if (isRangeNotSatisfiable(error)) {
+        let countQuery = supabase
+          .from("chunks")
+          .select("id", { count: "exact", head: true })
+          .eq("document_id", doc.id);
+        if (signal) {
+          countQuery = countQuery.abortSignal(signal);
+        }
+        const { count: exactCount, error: countError } = await countQuery;
+        if (countError) {
+          if (throwOnError) {
+            throw wrapSupabaseError(
+              "Supabase chunks count error",
+              countError,
+              signal
+            );
+          }
+          console.error("chunks count error:", countError);
+          return null;
+        }
+        return {
+          document,
+          chunks: [],
+          totalChunks: exactCount ?? 0,
+        };
+      }
+
       if (throwOnError) {
-        throw new Error(
-          `Supabase chunks lookup error (${error.code || "no-code"}): ${error.message}`
-        );
+        throw wrapSupabaseError("Supabase chunks lookup error", error, signal);
       }
       console.error("chunks by document_id error:", error);
       return null;
     }
 
-    const document = mapDocRow(doc as Record<string, unknown>);
     const chunks = (data ?? []).map((c: Record<string, unknown>) => ({
       content: c.content as string,
       source: document.source,
@@ -293,19 +412,22 @@ export function createRetrieval(
 
   async function fetchDocumentsByTitles(
     titles: string[],
-    throwOnError?: boolean
+    throwOnError?: boolean,
+    signal?: AbortSignal
   ): Promise<DocumentMetadata[]> {
     if (titles.length === 0) return [];
-    const { data, error } = await supabase
+    let query = supabase
       .from("documents")
       .select("source, title, speaker, date, url, soundcloud_url")
       .in("title", titles);
+    if (signal) {
+      query = query.abortSignal(signal);
+    }
+    const { data, error } = await query;
 
     if (error) {
       if (throwOnError) {
-        throw new Error(
-          `Supabase documents lookup error (${error.code || "no-code"}): ${error.message}`
-        );
+        throw wrapSupabaseError("Supabase documents lookup error", error, signal);
       }
       console.error("documents lookup error:", error);
       return [];
@@ -328,6 +450,7 @@ export function createRetrieval(
   ): Promise<ChunkResult[]> {
     const limit = options?.limit ?? 40;
     const offset = options?.offset ?? 0;
+    const signal = createTimeoutSignal(options?.timeoutMs);
 
     const canonical = resolveDocumentTitle(ref);
     if (canonical) {
@@ -335,21 +458,24 @@ export function createRetrieval(
         canonical,
         limit,
         offset,
-        options?.throwOnError
+        options?.throwOnError,
+        signal
       );
       if (exact && exact.chunks.length > 0) return exact.chunks;
     }
 
-    const { data, error } = await supabase.rpc("chunks_by_title", {
+    let rpcCall = supabase.rpc("chunks_by_title", {
       filter_title: ref,
       max_chunks: limit,
     });
+    if (signal) {
+      rpcCall = rpcCall.abortSignal(signal);
+    }
+    const { data, error } = await rpcCall;
 
     if (error) {
       if (options?.throwOnError) {
-        throw new Error(
-          `Supabase chunks_by_title error (${error.code || "no-code"}): ${error.message}`
-        );
+        throw wrapSupabaseError("Supabase chunks_by_title error", error, signal);
       }
       console.error("chunks_by_title error:", error);
       return [];
@@ -368,6 +494,7 @@ export function createRetrieval(
     const limit = options?.limit ?? 8;
     const offset = options?.offset ?? 0;
     const throwOnError = options?.throwOnError;
+    const signal = createTimeoutSignal(options?.timeoutMs);
 
     const resolution = resolveDocumentReference(ref);
 
@@ -376,7 +503,8 @@ export function createRetrieval(
         resolution.title,
         limit,
         offset,
-        throwOnError
+        throwOnError,
+        signal
       );
       if (page) {
         return {
@@ -386,7 +514,9 @@ export function createRetrieval(
           totalChunks: page.totalChunks,
           offset,
           limit,
-          hasMore: offset + page.chunks.length < page.totalChunks,
+          hasMore:
+            page.chunks.length > 0 &&
+            offset + page.chunks.length < page.totalChunks,
         };
       }
     }
@@ -394,7 +524,8 @@ export function createRetrieval(
     if (resolution.status === "ambiguous") {
       const candidates = await fetchDocumentsByTitles(
         resolution.candidates,
-        throwOnError
+        throwOnError,
+        signal
       );
       if (candidates.length > 0) {
         return { status: "ambiguous", candidates };
@@ -406,18 +537,20 @@ export function createRetrieval(
     const trimmed = ref.trim();
     if (trimmed.length >= 3) {
       const pattern = `%${escapeIlikePattern(trimmed)}%`;
-      const { data, error } = await supabase
+      let ilikeQuery = supabase
         .from("documents")
         .select("source, title, speaker, date, url, soundcloud_url")
         .ilike("title", pattern)
         .order("title", { ascending: true })
         .limit(10);
+      if (signal) {
+        ilikeQuery = ilikeQuery.abortSignal(signal);
+      }
+      const { data, error } = await ilikeQuery;
 
       if (error) {
         if (throwOnError) {
-          throw new Error(
-            `Supabase documents search error (${error.code || "no-code"}): ${error.message}`
-          );
+          throw wrapSupabaseError("Supabase documents search error", error, signal);
         }
         console.error("documents search error:", error);
         return { status: "not_found", candidates: [] };
@@ -431,7 +564,8 @@ export function createRetrieval(
           matches[0].title,
           limit,
           offset,
-          throwOnError
+          throwOnError,
+          signal
         );
         if (page) {
           return {
@@ -441,7 +575,9 @@ export function createRetrieval(
             totalChunks: page.totalChunks,
             offset,
             limit,
-            hasMore: offset + page.chunks.length < page.totalChunks,
+            hasMore:
+              page.chunks.length > 0 &&
+              offset + page.chunks.length < page.totalChunks,
           };
         }
       }
@@ -459,20 +595,26 @@ export function createRetrieval(
     options?: SearchWithinDocumentOptions
   ): Promise<ChunkResult[]> {
     const limit = options?.limit ?? 10;
+    const signal = createTimeoutSignal(options?.timeoutMs);
 
     let filterTitle: string;
     if (options?.exactOnly) {
-      const { data: doc, error: docError } = await supabase
+      let docQuery = supabase
         .from("documents")
         .select("title")
         .eq("title", title)
-        .limit(1)
-        .maybeSingle();
+        .limit(1);
+      if (signal) {
+        docQuery = docQuery.abortSignal(signal);
+      }
+      const { data: doc, error: docError } = await docQuery.maybeSingle();
 
       if (docError) {
         if (options.throwOnError) {
-          throw new Error(
-            `Supabase documents lookup error (${docError.code || "no-code"}): ${docError.message}`
+          throw wrapSupabaseError(
+            "Supabase documents lookup error",
+            docError,
+            signal
           );
         }
         console.error("documents lookup error:", docError);
@@ -490,7 +632,7 @@ export function createRetrieval(
       filterTitle = resolveDocumentTitle(title) ?? title;
     }
 
-    const embedding = await embed(query);
+    const embedding = await embedWithSignal(query, signal);
 
     let rpcCall = supabase.rpc("match_chunks_filtered", {
       query_embedding: embedding,
@@ -498,16 +640,18 @@ export function createRetrieval(
       match_count: limit,
       match_threshold: 0.1,
     });
-    if (options?.timeoutMs !== undefined) {
-      rpcCall = rpcCall.abortSignal(AbortSignal.timeout(options.timeoutMs));
+    if (signal) {
+      rpcCall = rpcCall.abortSignal(signal);
     }
 
     const { data, error } = await rpcCall;
 
     if (error) {
       if (options?.throwOnError) {
-        throw new Error(
-          `Supabase filtered retrieval error (${error.code || "no-code"}): ${error.message}`
+        throw wrapSupabaseError(
+          "Supabase filtered retrieval error",
+          error,
+          signal
         );
       }
       console.error("Filtered retrieval error:", error);

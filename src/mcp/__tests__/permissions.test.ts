@@ -77,7 +77,7 @@ describe("Database least-privilege and negative permission checks", () => {
     const updateDoc = await mcp
       .from("documents")
       .update({ speaker: "mutated" })
-      .eq("title", "Here I Am");
+      .eq("title", "__mcp_perm_test_nonexistent__");
     assert.equal(updateDoc.error?.code, "42501");
 
     const deleteDoc = await mcp

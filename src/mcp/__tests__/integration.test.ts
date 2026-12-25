@@ -286,6 +286,61 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
       assert.ok(p2.segments.length > 0);
       assert.notEqual(p2.segments[0].chunk_index, p1.segments[0].chunk_index);
 
+      // Offset == total_chunks and offset > total_chunks return empty page cleanly (not PGRST103 error)
+      for (const pastOffset of [p1.total_chunks, p1.total_chunks + 50]) {
+        const pastRes = await client.callTool({
+          name: "find_lecture",
+          arguments: {
+            title_or_ref: "Carnal Mind Defined",
+            offset: pastOffset,
+            limit: 8,
+          },
+        });
+        assert.notEqual(pastRes.isError, true);
+        const pastData = pastRes.structuredContent as typeof p1;
+        assert.equal(pastData.status, "found");
+        assert.equal(pastData.lecture?.lecture_id, "Carnal Mind Defined");
+        assert.equal(pastData.total_chunks, p1.total_chunks);
+        assert.equal(pastData.has_more, false);
+        assert.equal(pastData.segments.length, 0);
+        const pastSummary = (pastRes.content as Array<{ text: string }>)[0].text;
+        assert.match(pastSummary, new RegExp(`0 segments at offset ${pastOffset} of ${p1.total_chunks}`));
+        assert.doesNotMatch(pastSummary, /segments 0-\d+/);
+      }
+
+      // Textbook last page (well above the old 1,000 offset cap)
+      const textbookHead = await client.callTool({
+        name: "find_lecture",
+        arguments: { title_or_ref: "Elohim the Archetype", limit: 1, offset: 0 },
+      });
+      assert.notEqual(textbookHead.isError, true);
+      const tbHead = textbookHead.structuredContent as typeof p1;
+      assert.equal(tbHead.status, "found");
+      assert.ok(
+        tbHead.total_chunks > 1000,
+        `expected textbook to have > 1000 chunks, got ${tbHead.total_chunks}`
+      );
+      assert.equal(tbHead.has_more, true);
+
+      const lastPageOffset = tbHead.total_chunks - 5;
+      const textbookLast = await client.callTool({
+        name: "find_lecture",
+        arguments: {
+          title_or_ref: tbHead.lecture!.lecture_id,
+          offset: lastPageOffset,
+          limit: 10,
+        },
+      });
+      assert.notEqual(textbookLast.isError, true);
+      const tbLast = textbookLast.structuredContent as typeof p1 & {
+        segments: Array<{ chunk_index: number | null; text: string }>;
+      };
+      assert.equal(tbLast.status, "found");
+      assert.equal(tbLast.total_chunks, tbHead.total_chunks);
+      assert.equal(tbLast.segments.length, 5);
+      assert.equal(tbLast.has_more, false);
+      assert.ok(tbLast.segments[tbLast.segments.length - 1].text.length > 0);
+
       // Ambiguous reference returns candidates
       const ambRes = await client.callTool({
         name: "find_lecture",

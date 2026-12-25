@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   DocumentNotFoundError,
+  isTimeoutError,
   type RetrievalClient,
 } from "../lib/retrieval-core";
 import {
@@ -59,9 +60,7 @@ function toSafeToolError(
 
   onError?.(toolName, err);
 
-  const isTimeout =
-    err instanceof Error &&
-    (err.name === "TimeoutError" || err.name === "AbortError");
+  const isTimeout = isTimeoutError(err);
 
   const message = isTimeout
     ? `Tool "${toolName}" timed out waiting for the retrieval backend. Retry or narrow the query.`
@@ -160,6 +159,7 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
           limit: effectiveLimit,
           offset: effectiveOffset,
           throwOnError: true,
+          timeoutMs,
         });
 
         const structuredContent =
