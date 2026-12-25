@@ -73,6 +73,25 @@ function toSafeToolError(
 }
 
 /**
+ * Build a successful MCP tool response with a short summary in `content[0]`,
+ * the exact serialized structured payload in `content[1]` (for clients such as
+ * Claude Desktop that pass only `content` to the model), and the same object in
+ * `structuredContent` so the two cannot drift.
+ */
+function toToolSuccessResult<T extends Record<string, unknown>>(
+  summary: string,
+  structuredContent: T
+) {
+  return {
+    content: [
+      { type: "text" as const, text: summary },
+      { type: "text" as const, text: JSON.stringify(structuredContent) },
+    ],
+    structuredContent,
+  };
+}
+
+/**
  * Transport-agnostic MCP server exposing read-only IDMR lecture retrieval.
  * Connect to StdioServerTransport (or Streamable HTTP / InMemoryTransport).
  */
@@ -120,15 +139,10 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
           count: results.length,
           results,
         };
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: summarizeSearchResults(query, results),
-            },
-          ],
-          structuredContent,
-        };
+        return toToolSuccessResult(
+          summarizeSearchResults(query, results),
+          structuredContent
+        );
       } catch (err) {
         return toSafeToolError("search_lectures", err, onError);
       }
@@ -199,15 +213,10 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
                   segments: [],
                 };
 
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: summarizeFindLecture(structuredContent),
-            },
-          ],
-          structuredContent,
-        };
+        return toToolSuccessResult(
+          summarizeFindLecture(structuredContent),
+          structuredContent
+        );
       } catch (err) {
         return toSafeToolError("find_lecture", err, onError);
       }
@@ -249,15 +258,10 @@ export function createMcpServer(deps: CreateMcpServerDeps): McpServer {
           count: results.length,
           results,
         };
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: summarizeSearchResults(query, results, lecture_id),
-            },
-          ],
-          structuredContent,
-        };
+        return toToolSuccessResult(
+          summarizeSearchResults(query, results, lecture_id),
+          structuredContent
+        );
       } catch (err) {
         return toSafeToolError("search_within_lecture", err, onError);
       }

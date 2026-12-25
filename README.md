@@ -108,9 +108,9 @@ console.log(`MCP_SUPABASE_JWT=${h}.${p}.${s}`);
 **Using an imported ES256 signing key (recommended when migrating off Legacy HS256)**
 
 1. Generate a P-256 signing keypair locally with `supabase gen signing-key --algorithm ES256` (or OpenSSL/Node JWK generation) and keep the private key in a local secret manager, never in `.env.local` or git.
-2. Import that key under Supabase Dashboard (**Project Settings > JWT Signing Keys**) so Supabase publishes its public JWK to the project JWKS and PostgREST verifies tokens signed by it.
-3. Mint `MCP_SUPABASE_JWT` with header `{"alg": "ES256", "typ": "JWT", "kid": "<imported-key-id>"}` and payload `{"role": "mcp_readonly", "iss": "supabase", "iat": <now>, "exp": <expiry>}` signed with your local ES256 private key.
-4. Once verified, you can revoke the Legacy JWT Secret in **Project Settings > JWT Signing Keys**.
+2. Import that key under Supabase Dashboard (**Project Settings > JWT Signing Keys**). Supabase imports it as a **standby key**; click **Rotate key** to activate it so Supabase publishes its public JWK to the project JWKS and PostgREST verifies tokens signed by it.
+3. Mint `MCP_SUPABASE_JWT` with header `{"alg": "ES256", "typ": "JWT", "kid": "<imported-key-id>"}` and payload `{"role": "mcp_readonly", "iss": "supabase", "iat": <now>, "exp": <expiry>}` signed with your local ES256 private key, and test the new token against `npm run test:mcp` before removing the legacy key.
+4. Once the ES256 token is verified, you can revoke the Legacy JWT Secret in **Project Settings > JWT Signing Keys**.
 
 **Expiry, renewal, and revocation**
 
@@ -151,7 +151,7 @@ Pass `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `MCP_SUPABASE_JWT`,
 
 ### Tools
 
-All three tools declare `readOnlyHint: true`, `destructiveHint: false`, and `idempotentHint: true`, validate inputs with Zod, and return full passages once in `structuredContent` alongside a compact summary in `content` so passages are not duplicated across both fields.
+All three tools declare `readOnlyHint: true`, `destructiveHint: false`, and `idempotentHint: true`, validate inputs with Zod, and return `structuredContent` alongside two `content` text blocks: a short summary and the serialized JSON payload (`JSON.stringify(structuredContent)`). Including the JSON payload in `content` ensures clients that pass only `content` to the model (such as Claude Desktop) still receive full passages and citations while structured clients can consume `structuredContent`.
 
 | Tool | Inputs | Behavior |
 | --- | --- | --- |

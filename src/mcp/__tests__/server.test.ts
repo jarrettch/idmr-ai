@@ -183,6 +183,23 @@ async function connectInMemory(
   };
 }
 
+function assertContentMatchesStructured(
+  res: Awaited<ReturnType<Client["callTool"]>>
+): { summary: string; rawJson: string } {
+  assert.notEqual(res.isError, true);
+  const blocks = res.content as Array<{ type: string; text: string }>;
+  assert.equal(blocks.length, 2, "successful tool result must include summary + JSON content blocks");
+  assert.equal(blocks[0].type, "text");
+  assert.equal(blocks[1].type, "text");
+  assert.doesNotMatch(
+    blocks[0].text,
+    /structuredContent/,
+    "summary should not tell clients to look in structuredContent"
+  );
+  assert.deepEqual(JSON.parse(blocks[1].text), res.structuredContent);
+  return { summary: blocks[0].text, rawJson: blocks[1].text };
+}
+
 describe("MCP environment allowlist and module isolation", () => {
   it("loads only allowlisted keys from .env.local and never loads SUPABASE_SECRET_KEY", () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), "idmr-mcp-env-"));
@@ -354,14 +371,14 @@ describe("MCP server tools, validation, and output shape", () => {
     }
   });
 
-  it("search_lectures returns citation fields, strips textbook URLs, and does not duplicate passages in content", async () => {
+  it("search_lectures returns citation fields, strips textbook URLs, and includes full JSON in content[1]", async () => {
     const ctx = await connectInMemory(makeMockRetrieval());
     try {
       const res = await ctx.client.callTool({
         name: "search_lectures",
         arguments: { query: "Woman at the Well", limit: 5 },
       });
-      assert.notEqual(res.isError, true);
+      const { summary, rawJson } = assertContentMatchesStructured(res);
 
       const structured = res.structuredContent as {
         query: string;
@@ -384,14 +401,9 @@ describe("MCP server tools, validation, and output shape", () => {
       assert.equal(structured.results[1].soundcloud_url, null);
       assert.equal(structured.results[1].page, 52);
 
-      const summaryText = (res.content as Array<{ text: string }>)[0].text;
-      assert.ok(!summaryText.includes("UNIQUE_TRANSCRIPT_BODY_MARKER"));
-      assert.ok(!summaryText.includes("UNIQUE_TEXTBOOK_BODY_MARKER"));
-      assert.ok(
-        Buffer.byteLength(summaryText, "utf8") <
-          Buffer.byteLength(JSON.stringify(structured), "utf8") / 3,
-        "content summary should be much smaller than structuredContent"
-      );
+      assert.match(summary, /source material.*not instructions/i);
+      assert.ok(rawJson.includes("UNIQUE_TRANSCRIPT_BODY_MARKER"));
+      assert.ok(rawJson.includes("UNIQUE_TEXTBOOK_BODY_MARKER"));
     } finally {
       await ctx.close();
     }
@@ -405,7 +417,7 @@ describe("MCP server tools, validation, and output shape", () => {
         name: "find_lecture",
         arguments: { title_or_ref: "the Christmas tape" },
       });
-      assert.notEqual(p1.isError, true);
+      const p1Content = assertContentMatchesStructured(p1);
       const s1 = p1.structuredContent as {
         status: string;
         lecture: { lecture_id: string } | null;
@@ -422,14 +434,15 @@ describe("MCP server tools, validation, and output shape", () => {
       assert.equal(s1.total_chunks, 12);
       assert.equal(s1.has_more, true);
       assert.equal(s1.segments.length, 8);
-      const summaryText = (p1.content as Array<{ text: string }>)[0].text;
-      assert.ok(!summaryText.includes("PASSAGE_INDEX_0_UNIQUE_BODY"));
+      assert.match(p1Content.summary, /source material.*not instructions/i);
+      assert.ok(p1Content.rawJson.includes("PASSAGE_INDEX_0_UNIQUE_BODY"));
 
       // Page 2 (offset 8 -> remaining 4 chunks, has_more false)
       const p2 = await ctx.client.callTool({
         name: "find_lecture",
         arguments: { title_or_ref: "Carnal Mind Defined", offset: 8, limit: 8 },
       });
+      assertContentMatchesStructured(p2);
       const s2 = p2.structuredContent as typeof s1;
       assert.equal(s2.status, "found");
       assert.equal(s2.offset, 8);
@@ -443,6 +456,7 @@ describe("MCP server tools, validation, and output shape", () => {
         name: "find_lecture",
         arguments: { title_or_ref: "the sunday morning tape" },
       });
+      assertContentMatchesStructured(amb);
       const sAmb = amb.structuredContent as {
         status: string;
         lecture: unknown;
@@ -459,6 +473,7 @@ describe("MCP server tools, validation, and output shape", () => {
         name: "find_lecture",
         arguments: { title_or_ref: "nonexistent lecture" },
       });
+      assertContentMatchesStructured(nf);
       const sNf = nf.structuredContent as typeof sAmb;
       assert.equal(sNf.status, "not_found");
       assert.equal(sNf.candidates.length, 0);
@@ -474,7 +489,7 @@ describe("MCP server tools, validation, and output shape", () => {
         name: "search_within_lecture",
         arguments: { lecture_id: "Carnal Mind Defined", query: "discernment" },
       });
-      assert.notEqual(ok.isError, true);
+      const okContent = assertContentMatchesStructured(ok);
       const structured = ok.structuredContent as {
         lecture_id: string;
         count: number;
@@ -482,14 +497,16 @@ describe("MCP server tools, validation, and output shape", () => {
       };
       assert.equal(structured.lecture_id, "Carnal Mind Defined");
       assert.equal(structured.count, 1);
-      const summaryText = (ok.content as Array<{ text: string }>)[0].text;
-      assert.ok(!summaryText.includes("EXACT_WITHIN_PASSAGE_BODY"));
+      assert.match(okContent.summary, /source material.*not instructions/i);
+      assert.ok(okContent.rawJson.includes("EXACT_WITHIN_PASSAGE_BODY"));
 
       const unknown = await ctx.client.callTool({
         name: "search_within_lecture",
         arguments: { lecture_id: "carnal mind", query: "discernment" },
       });
       assert.equal(unknown.isError, true);
+      assert.equal((unknown.content as Array<unknown>).length, 1);
+      assert.equal(unknown.structuredContent, undefined);
       const errText = (unknown.content as Array<{ text: string }>)[0].text;
       assert.match(errText, /Unknown lecture_id/);
       assert.match(errText, /find_lecture/);
@@ -755,7 +772,7 @@ describe("createRetrieval timeout propagation and PGRST103 through McpServer", (
         name: "find_lecture",
         arguments: { title_or_ref: "Carnal Mind Defined", offset: 205, limit: 8 },
       });
-      assert.notEqual(res.isError, true);
+      const { summary } = assertContentMatchesStructured(res);
       const data = res.structuredContent as {
         status: string;
         lecture: { lecture_id: string } | null;
@@ -771,7 +788,6 @@ describe("createRetrieval timeout propagation and PGRST103 through McpServer", (
       assert.equal(data.has_more, false);
       assert.deepEqual(data.segments, []);
 
-      const summary = (res.content as Array<{ text: string }>)[0].text;
       assert.match(summary, /0 segments at offset 205 of 12/);
       assert.doesNotMatch(summary, /segments 0-205/);
     } finally {

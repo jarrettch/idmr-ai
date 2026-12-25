@@ -54,6 +54,19 @@ function buildSanitizedParentEnv(): NodeJS.ProcessEnv & Record<string, string> {
   return clean as NodeJS.ProcessEnv & Record<string, string>;
 }
 
+function assertContentMatchesStructured(
+  res: Awaited<ReturnType<Client["callTool"]>>
+): { summary: string; rawJson: string } {
+  assert.notEqual(res.isError, true);
+  const blocks = res.content as Array<{ type: string; text: string }>;
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].type, "text");
+  assert.equal(blocks[1].type, "text");
+  assert.doesNotMatch(blocks[0].text, /structuredContent/);
+  assert.deepEqual(JSON.parse(blocks[1].text), res.structuredContent);
+  return { summary: blocks[0].text, rawJson: blocks[1].text };
+}
+
 describe("MCP stdio transport integration (offline)", () => {
   it("spawns stdio server, lists tools, and calls all three tools over stdio", async () => {
     const transport = new StdioClientTransport({
@@ -76,7 +89,7 @@ describe("MCP stdio transport integration (offline)", () => {
         name: "search_lectures",
         arguments: { query: "Woman at the Well", limit: 3 },
       });
-      assert.notEqual(searchRes.isError, true);
+      assertContentMatchesStructured(searchRes);
       const searchData = searchRes.structuredContent as { count: number };
       assert.equal(searchData.count, 1);
 
@@ -84,7 +97,7 @@ describe("MCP stdio transport integration (offline)", () => {
         name: "find_lecture",
         arguments: { title_or_ref: "Carnal Mind Defined", limit: 5, offset: 0 },
       });
-      assert.notEqual(findRes.isError, true);
+      assertContentMatchesStructured(findRes);
       const findData = findRes.structuredContent as {
         status: string;
         total_chunks: number;
@@ -98,13 +111,14 @@ describe("MCP stdio transport integration (offline)", () => {
         name: "search_within_lecture",
         arguments: { lecture_id: "Carnal Mind Defined", query: "mind" },
       });
-      assert.notEqual(withinRes.isError, true);
+      assertContentMatchesStructured(withinRes);
 
       const badWithin = await client.callTool({
         name: "search_within_lecture",
         arguments: { lecture_id: "unknown lecture", query: "mind" },
       });
       assert.equal(badWithin.isError, true);
+      assert.equal((badWithin.content as Array<unknown>).length, 1);
     } finally {
       await client.close();
     }
@@ -236,7 +250,7 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
         name: "search_lectures",
         arguments: { query: "Woman at the Well", limit: 5 },
       });
-      assert.notEqual(searchRes.isError, true);
+      const searchContent = assertContentMatchesStructured(searchRes);
       const searchData = searchRes.structuredContent as {
         count: number;
         results: Array<{ lecture_id: string; url: string | null; text: string }>;
@@ -250,15 +264,15 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
         (r) => r.lecture_id === "Woman at the Well"
       )!;
       assert.ok(firstMatch.url?.startsWith("http"), "transcript should include source URL");
-      const searchSummary = (searchRes.content as Array<{ text: string }>)[0].text;
-      assert.ok(!searchSummary.includes(firstMatch.text.slice(0, 80)));
+      assert.match(searchContent.summary, /source material.*not instructions/i);
+      assert.ok(searchContent.rawJson.includes(firstMatch.text.slice(0, 80)));
 
       // 2. find_lecture with alias resolution + pagination
       const findPage1 = await client.callTool({
         name: "find_lecture",
         arguments: { title_or_ref: "the Christmas tape" },
       });
-      assert.notEqual(findPage1.isError, true);
+      const p1Content = assertContentMatchesStructured(findPage1);
       const p1 = findPage1.structuredContent as {
         status: string;
         lecture: { lecture_id: string; url: string | null } | null;
@@ -266,7 +280,7 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
         has_more: boolean;
         limit: number;
         offset: number;
-        segments: Array<{ chunk_index: number | null }>;
+        segments: Array<{ chunk_index: number | null; text: string }>;
       };
       assert.equal(p1.status, "found");
       assert.equal(p1.lecture?.lecture_id, "Carnal Mind Defined");
@@ -274,12 +288,14 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
       assert.equal(p1.limit, 8);
       assert.ok(p1.total_chunks > 8);
       assert.equal(p1.has_more, true);
+      assert.match(p1Content.summary, /source material.*not instructions/i);
+      assert.ok(p1Content.rawJson.includes(p1.segments[0].text.slice(0, 80)));
 
       const findPage2 = await client.callTool({
         name: "find_lecture",
         arguments: { title_or_ref: "Carnal Mind Defined", offset: 8, limit: 8 },
       });
-      assert.notEqual(findPage2.isError, true);
+      assertContentMatchesStructured(findPage2);
       const p2 = findPage2.structuredContent as typeof p1;
       assert.equal(p2.status, "found");
       assert.equal(p2.offset, 8);
@@ -296,14 +312,13 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
             limit: 8,
           },
         });
-        assert.notEqual(pastRes.isError, true);
+        const { summary: pastSummary } = assertContentMatchesStructured(pastRes);
         const pastData = pastRes.structuredContent as typeof p1;
         assert.equal(pastData.status, "found");
         assert.equal(pastData.lecture?.lecture_id, "Carnal Mind Defined");
         assert.equal(pastData.total_chunks, p1.total_chunks);
         assert.equal(pastData.has_more, false);
         assert.equal(pastData.segments.length, 0);
-        const pastSummary = (pastRes.content as Array<{ text: string }>)[0].text;
         assert.match(pastSummary, new RegExp(`0 segments at offset ${pastOffset} of ${p1.total_chunks}`));
         assert.doesNotMatch(pastSummary, /segments 0-\d+/);
       }
@@ -313,7 +328,7 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
         name: "find_lecture",
         arguments: { title_or_ref: "Elohim the Archetype", limit: 1, offset: 0 },
       });
-      assert.notEqual(textbookHead.isError, true);
+      assertContentMatchesStructured(textbookHead);
       const tbHead = textbookHead.structuredContent as typeof p1;
       assert.equal(tbHead.status, "found");
       assert.ok(
@@ -331,10 +346,8 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
           limit: 10,
         },
       });
-      assert.notEqual(textbookLast.isError, true);
-      const tbLast = textbookLast.structuredContent as typeof p1 & {
-        segments: Array<{ chunk_index: number | null; text: string }>;
-      };
+      assertContentMatchesStructured(textbookLast);
+      const tbLast = textbookLast.structuredContent as typeof p1;
       assert.equal(tbLast.status, "found");
       assert.equal(tbLast.total_chunks, tbHead.total_chunks);
       assert.equal(tbLast.segments.length, 5);
@@ -346,13 +359,26 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
         name: "find_lecture",
         arguments: { title_or_ref: "the sunday morning tape" },
       });
-      assert.notEqual(ambRes.isError, true);
+      assertContentMatchesStructured(ambRes);
       const amb = ambRes.structuredContent as {
         status: string;
         candidates: Array<{ lecture_id: string }>;
       };
       assert.equal(amb.status, "ambiguous");
       assert.ok(amb.candidates.length >= 2);
+
+      // Not found reference returns not_found
+      const notFoundRes = await client.callTool({
+        name: "find_lecture",
+        arguments: { title_or_ref: "zzz_nonexistent_lecture_ref_99999" },
+      });
+      assertContentMatchesStructured(notFoundRes);
+      const notFound = notFoundRes.structuredContent as {
+        status: string;
+        candidates: unknown[];
+      };
+      assert.equal(notFound.status, "not_found");
+      assert.equal(notFound.candidates.length, 0);
 
       // 3. search_within_lecture exact match vs unknown ID
       const withinOk = await client.callTool({
@@ -363,17 +389,19 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
           limit: 3,
         },
       });
-      assert.notEqual(withinOk.isError, true);
+      const withinContent = assertContentMatchesStructured(withinOk);
       const withinData = withinOk.structuredContent as {
         lecture_id: string;
         count: number;
-        results: Array<{ lecture_id: string }>;
+        results: Array<{ lecture_id: string; text: string }>;
       };
       assert.equal(withinData.lecture_id, "Carnal Mind Defined");
       assert.ok(withinData.count > 0);
       assert.ok(
         withinData.results.every((r) => r.lecture_id === "Carnal Mind Defined")
       );
+      assert.match(withinContent.summary, /source material.*not instructions/i);
+      assert.ok(withinContent.rawJson.includes(withinData.results[0].text.slice(0, 80)));
 
       // Alias/partial title must fail (exact canonical title only)
       const withinFuzzy = await client.callTool({
@@ -381,6 +409,7 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
         arguments: { lecture_id: "the Christmas tape", query: "carnal mind" },
       });
       assert.equal(withinFuzzy.isError, true);
+      assert.equal((withinFuzzy.content as Array<unknown>).length, 1);
 
       // Unknown lecture_id must fail
       const withinUnknown = await client.callTool({
@@ -388,6 +417,7 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
         arguments: { lecture_id: "Nonexistent Lecture 99999", query: "test" },
       });
       assert.equal(withinUnknown.isError, true);
+      assert.equal((withinUnknown.content as Array<unknown>).length, 1);
     } finally {
       await client.close();
     }

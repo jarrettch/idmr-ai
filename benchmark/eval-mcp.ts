@@ -137,20 +137,12 @@ async function main(): Promise<void> {
       const avgStructured = Math.round(
         sizeStats.structuredBytesTotal / sizeStats.queries
       );
-      const avgTotal = avgContent + avgStructured;
-      const duplicatedEstimate = avgStructured * 2;
-      const savedPct = Math.round(
-        ((duplicatedEstimate - avgTotal) / duplicatedEstimate) * 100
-      );
       console.log("\n=== MCP search_lectures response sizes (UTF-8 bytes) ===");
       console.log(
-        `  content summary     avg ${avgContent} B   max ${sizeStats.contentBytesMax} B`
+        `  content             avg ${avgContent} B   max ${sizeStats.contentBytesMax} B`
       );
       console.log(
         `  structuredContent   avg ${avgStructured} B   max ${sizeStats.structuredBytesMax} B`
-      );
-      console.log(
-        `  combined            avg ${avgTotal} B (~${savedPct}% smaller than duplicating full JSON in content)`
       );
     }
 
