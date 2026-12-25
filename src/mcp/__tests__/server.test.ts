@@ -31,7 +31,9 @@ import {
   MAX_TITLE_REF_LENGTH,
   SEARCH_LECTURES_MAX_LIMIT,
   SEARCH_WITHIN_MAX_LIMIT,
+  toSegmentOutput,
 } from "../schemas";
+import { getTextbookAttribution } from "../../lib/textbook";
 import { createMcpServer } from "../server";
 
 function makeJwt(payload: Record<string, unknown>): string {
@@ -386,6 +388,9 @@ describe("MCP server tools, validation, and output shape", () => {
         results: Array<{
           lecture_id: string;
           source: string;
+          speaker: string | null;
+          volume: string | null;
+          author: string | null;
           url: string | null;
           soundcloud_url: string | null;
           page: number | null;
@@ -394,9 +399,13 @@ describe("MCP server tools, validation, and output shape", () => {
       };
       assert.equal(structured.count, 2);
       assert.equal(structured.results[0].lecture_id, "Woman at the Well");
+      assert.equal(structured.results[0].volume, null);
+      assert.equal(structured.results[0].author, null);
       assert.equal(structured.results[0].url, "https://idmr.net/transcripts/woman-at-the-well");
       assert.equal(structured.results[0].soundcloud_url, "https://soundcloud.com/idmr/woman-at-the-well");
       assert.equal(structured.results[1].source, "textbook");
+      assert.equal(structured.results[1].volume, "I");
+      assert.equal(structured.results[1].author, "Dr. Henry Clifford Kinley");
       assert.equal(structured.results[1].url, null);
       assert.equal(structured.results[1].soundcloud_url, null);
       assert.equal(structured.results[1].page, 52);
@@ -792,6 +801,53 @@ describe("createRetrieval timeout propagation and PGRST103 through McpServer", (
       assert.doesNotMatch(summary, /segments 0-205/);
     } finally {
       await ctx.close();
+    }
+  });
+});
+
+describe("Textbook volume and author attribution", () => {
+  it("maps textbook PDF page boundaries, missing pages, and transcripts accurately", () => {
+    const cases: Array<{
+      label: string;
+      source: string;
+      page?: number | null;
+      volume: string | null;
+      author: string | null;
+    }> = [
+      { label: "page 22 (front matter)", source: "textbook", page: 22, volume: null, author: null },
+      { label: "page 23 (Vol I start)", source: "textbook", page: 23, volume: "I", author: "Dr. Henry Clifford Kinley" },
+      { label: "page 152 (Vol I end)", source: "textbook", page: 152, volume: "I", author: "Dr. Henry Clifford Kinley" },
+      { label: "page 153 (Vol II start)", source: "textbook", page: 153, volume: "II", author: "Dr. Henry Clifford Kinley" },
+      { label: "page 206 (Vol II end)", source: "textbook", page: 206, volume: "II", author: "Dr. Henry Clifford Kinley" },
+      { label: "page 207 (Vol III start)", source: "textbook", page: 207, volume: "III", author: "Dr. Robert Harris" },
+      { label: "page 335 (Vol III end)", source: "textbook", page: 335, volume: "III", author: "Dr. Robert Harris" },
+      { label: "page 336 (Vol IV start)", source: "textbook", page: 336, volume: "IV", author: "Dr. Henry Clifford Kinley" },
+      { label: "missing page (undefined)", source: "textbook", page: undefined, volume: null, author: null },
+      { label: "missing page (null)", source: "textbook", page: null, volume: null, author: null },
+      { label: "transcript (no page)", source: "transcript", page: undefined, volume: null, author: null },
+      { label: "transcript (even with page)", source: "transcript", page: 250, volume: null, author: null },
+    ];
+
+    for (const tc of cases) {
+      assert.deepEqual(
+        getTextbookAttribution(tc.source, tc.page),
+        { volume: tc.volume, author: tc.author },
+        tc.label
+      );
+
+      const seg = toSegmentOutput({
+        content: "Sample passage",
+        source: tc.source,
+        title: tc.source === "textbook" ? "Elohim the Archetype (Original) Pattern of the Universe" : "Woman at the Well",
+        speaker: tc.source === "transcript" ? "Dr. Henry Clifford Kinley" : undefined,
+        page: tc.page ?? undefined,
+        similarity: 0.9,
+      });
+      assert.equal(seg.volume, tc.volume, `${tc.label} segment.volume`);
+      assert.equal(seg.author, tc.author, `${tc.label} segment.author`);
+      if (tc.source === "transcript") {
+        assert.equal(seg.speaker, "Dr. Henry Clifford Kinley");
+      }
     }
   });
 });

@@ -21,6 +21,7 @@ import {
   searchWithinDocument,
   type ChunkResult,
 } from "@/lib/retrieval";
+import { getTextbookAttribution } from "@/lib/textbook";
 import {
   checkRateLimit,
   clientKey,
@@ -205,7 +206,13 @@ ${conversationSummary}`,
         // Step 3: Format context and stream the answer
         const context = allChunks
           .map((c, i) => {
-            const sourceInfo = `[Source ${i + 1}] "${c.title}"${c.speaker ? ` by ${c.speaker}` : ""}${c.date ? ` (${c.date})` : ""}`;
+            const textbook = getTextbookAttribution(c.source, c.page);
+            const volumeInfo = textbook.volume ? `, Volume ${textbook.volume}` : "";
+            const authorName =
+              c.source === "textbook" ? textbook.author : c.speaker;
+            const authorInfo = authorName ? ` by ${authorName}` : "";
+            const dateInfo = c.date ? ` (${c.date})` : "";
+            const sourceInfo = `[Source ${i + 1}] "${c.title}"${volumeInfo}${authorInfo}${dateInfo}`;
             // Only include URL for transcripts (textbook is not hosted on idmr.net)
             const urlInfo =
               c.source === "transcript" && c.url ? `\nURL: ${c.url}` : "";
@@ -233,7 +240,7 @@ You have access to:
 - If a cited source also has a SoundCloud link, add a second markdown link labeled "Listen on SoundCloud" immediately after the transcript link. Format: Source: [Title](URL) · [Listen on SoundCloud](SoundCloud URL). Only do this when a SoundCloud link is provided for that source — never invent one.
 - If multiple transcripts are relevant, include multiple links.
 - The textbook "Elohim the Archetype" is not available online, so don't include links for textbook citations.
-- When citing the textbook, credit Dr. Henry Clifford Kinley as author; credit Dr. Robert Harris only when the retrieved passage is clearly from Volume III.
+- When citing the textbook, use the volume and author shown on the source line rather than guessing from the passage text. If no volume or author appears on the source line, cite the textbook title without inventing one.
 - If the retrieved sources don't contain enough information, say so and suggest what the user might search for instead.
 - Be clear and direct. Use the language and terminology from the source material accurately.
 - For broad theological questions, draw from multiple sources to give a comprehensive answer rather than relying on a single chunk.

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ChunkResult, DocumentMetadata } from "../lib/retrieval-core";
+import { getTextbookAttribution } from "../lib/textbook";
 
 export const MAX_QUERY_LENGTH = 500;
 export const MAX_TITLE_REF_LENGTH = 200;
@@ -107,6 +108,8 @@ export const segmentOutputSchema = z.object({
   title: z.string(),
   source: z.string(),
   speaker: z.string().nullable(),
+  volume: z.enum(["I", "II", "III", "IV"]).nullable(),
+  author: z.string().nullable(),
   date: z.string().nullable(),
   url: z.string().nullable(),
   soundcloud_url: z.string().nullable(),
@@ -159,11 +162,14 @@ export function toLectureSummary(doc: DocumentMetadata): LectureSummary {
 
 export function toSegmentOutput(chunk: ChunkResult): SegmentOutput {
   const isTranscript = chunk.source === "transcript";
+  const { volume, author } = getTextbookAttribution(chunk.source, chunk.page);
   return {
     lecture_id: chunk.title,
     title: chunk.title,
     source: chunk.source,
     speaker: chunk.speaker ?? null,
+    volume,
+    author,
     date: chunk.date ?? null,
     url: isTranscript ? (chunk.url ?? null) : null,
     soundcloud_url: isTranscript ? (chunk.soundcloud_url ?? null) : null,
