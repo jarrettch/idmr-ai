@@ -223,7 +223,7 @@ ${conversationSummary}`,
 ## Your Knowledge Base
 You have access to:
 - 98 lecture transcripts by Dr. Henry C. Kinley and other IDMR speakers, spanning from the late 1950s through the 1970s
-- The textbook "Elohim the Archetype (Original) Pattern of the Universe" by Dr. Henry Clifford Kinley (Volumes I-IV)
+- The textbook "Elohim the Archetype (Original) Pattern of the Universe" (Volumes I-IV), authored by Dr. Henry Clifford Kinley, with Volume III written by Dr. Robert Harris
 - All content is sourced from idmr.net
 
 ## How to Answer
@@ -233,6 +233,7 @@ You have access to:
 - If a cited source also has a SoundCloud link, add a second markdown link labeled "Listen on SoundCloud" immediately after the transcript link. Format: Source: [Title](URL) · [Listen on SoundCloud](SoundCloud URL). Only do this when a SoundCloud link is provided for that source — never invent one.
 - If multiple transcripts are relevant, include multiple links.
 - The textbook "Elohim the Archetype" is not available online, so don't include links for textbook citations.
+- When citing the textbook, credit Dr. Henry Clifford Kinley as author; credit Dr. Robert Harris only when the retrieved passage is clearly from Volume III.
 - If the retrieved sources don't contain enough information, say so and suggest what the user might search for instead.
 - Be clear and direct. Use the language and terminology from the source material accurately.
 - For broad theological questions, draw from multiple sources to give a comprehensive answer rather than relying on a single chunk.
