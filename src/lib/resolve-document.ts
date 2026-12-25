@@ -85,17 +85,23 @@ const INDEX: IndexedDoc[] = DOCUMENT_ALIASES.map((d) => {
   return { title: d.title, fields, union };
 });
 
+export type DocumentResolution =
+  | { status: "resolved"; title: string }
+  | { status: "ambiguous"; candidates: string[] }
+  | { status: "not_found"; candidates: [] };
+
+const MAX_CANDIDATES = 10;
+
 /**
- * Best-matching canonical title for `ref`, or null if nothing clears
- * `threshold`. Threshold is the fraction of the query's trigrams that must
- * appear in the winning title/alias.
+ * Resolve `ref` to a single canonical document title, an ambiguous candidate
+ * list when multiple documents tie, or `not_found`.
  */
-export function resolveDocumentTitle(
+export function resolveDocumentReference(
   ref: string,
   threshold = 0.6
-): string | null {
+): DocumentResolution {
   const qNorm = normalizeQuery(ref);
-  if (qNorm.length === 0) return null;
+  if (qNorm.length === 0) return { status: "not_found", candidates: [] };
 
   // Exact-alias fast path: a reference that IS one of a document's
   // titles/aliases verbatim (normalized) resolves regardless of length —
@@ -108,16 +114,30 @@ export function resolveDocumentTitle(
   // win the substring boost instead. An alias shared by several documents is
   // ambiguous and falls through to the guarded scoring below.
   const rawNorm = normalize(ref);
+  let ambiguousExact: string[] = [];
   for (const candidate of rawNorm === qNorm ? [qNorm] : [rawNorm, qNorm]) {
     const exactMatches = INDEX.filter((doc) =>
       doc.fields.some((f) => f.norm === candidate)
     );
-    if (exactMatches.length === 1) return exactMatches[0].title;
+    if (exactMatches.length === 1) {
+      return { status: "resolved", title: exactMatches[0].title };
+    }
+    if (exactMatches.length > 1 && ambiguousExact.length === 0) {
+      ambiguousExact = exactMatches.slice(0, MAX_CANDIDATES).map((d) => d.title);
+    }
   }
 
-  if (qNorm.length < MIN_QUERY_CHARS) return null;
+  if (qNorm.length < MIN_QUERY_CHARS) {
+    return ambiguousExact.length > 1
+      ? { status: "ambiguous", candidates: ambiguousExact }
+      : { status: "not_found", candidates: [] };
+  }
   const qGrams = trigrams(qNorm);
-  if (qGrams.size === 0) return null;
+  if (qGrams.size === 0) {
+    return ambiguousExact.length > 1
+      ? { status: "ambiguous", candidates: ambiguousExact }
+      : { status: "not_found", candidates: [] };
+  }
 
   // Score every document: `score` is query-containment (how much of the query
   // appears in the doc's best field or field-union), `tight` is the best
@@ -163,11 +183,15 @@ export function resolveDocumentTitle(
 
   scored.sort((a, b) => b.score - a.score);
   const best = scored[0];
-  if (!best || best.score < threshold) return null;
+  if (!best || best.score < threshold) {
+    return ambiguousExact.length > 1
+      ? { status: "ambiguous", candidates: ambiguousExact }
+      : { status: "not_found", candidates: [] };
+  }
 
   // Clear winner: nothing else comes close.
   if (best.score - (scored[1]?.score ?? 0) >= AMBIGUITY_MARGIN) {
-    return best.title;
+    return { status: "resolved", title: best.title };
   }
 
   // Near-tie: several documents contain (most of) the query. Resolve only if
@@ -179,9 +203,25 @@ export function resolveDocumentTitle(
   const contenders = scored.filter(
     (d) => d.score >= threshold && d.score > best.score - AMBIGUITY_MARGIN
   );
-  contenders.sort((a, b) => b.tight - a.tight);
+  contenders.sort((a, b) => b.tight - a.tight || b.score - a.score);
   if (contenders[0].tight - (contenders[1]?.tight ?? 0) >= TIGHTNESS_MARGIN) {
-    return contenders[0].title;
+    return { status: "resolved", title: contenders[0].title };
   }
-  return null;
+  return {
+    status: "ambiguous",
+    candidates: contenders.slice(0, MAX_CANDIDATES).map((c) => c.title),
+  };
+}
+
+/**
+ * Best-matching canonical title for `ref`, or null if nothing clears
+ * `threshold`. Threshold is the fraction of the query's trigrams that must
+ * appear in the winning title/alias.
+ */
+export function resolveDocumentTitle(
+  ref: string,
+  threshold = 0.6
+): string | null {
+  const resolution = resolveDocumentReference(ref, threshold);
+  return resolution.status === "resolved" ? resolution.title : null;
 }
