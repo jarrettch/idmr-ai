@@ -33,6 +33,7 @@ jobs:
       # aliases:check reads gitignored data/raw/, so it runs locally only.
       - run: npm run test:pipeline
       - run: npm run test:resolve
+      - run: npm run test:mcp
       - run: npx next typegen
       - run: npx tsc --noEmit
 

@@ -78,6 +78,65 @@ npm run dev
 
 Open `http://localhost:3000`.
 
+## MCP server
+
+This repo includes a read-only Model Context Protocol (MCP) server built with `@modelcontextprotocol/sdk` that exposes the lecture retrieval layer over `stdio` for Claude Code and Claude Desktop. The server core in [src/mcp/server.ts](src/mcp/server.ts) is transport-agnostic, and [src/mcp/stdio.ts](src/mcp/stdio.ts) binds it to `StdioServerTransport`. Both reuse [src/lib/retrieval-core.ts](src/lib/retrieval-core.ts) without duplicating the hybrid search logic.
+
+### Setup and credentials
+
+Apply [supabase/schema.sql](supabase/schema.sql) in the Supabase SQL Editor. It creates a `mcp_readonly` Postgres role granted to `authenticator` with `SELECT` on `documents` and `chunks`, `EXECUTE` on the four retrieval RPCs, and RLS policies scoped only to `mcp_readonly`. The `anon` role remains at zero access, and `check_rate_limit` is revoked from `PUBLIC`, `anon`, `authenticated`, and `mcp_readonly` while remaining granted to `service_role`.
+
+Mint a JWT signed with your Supabase project's Legacy JWT Secret containing `{"role": "mcp_readonly", "iss": "supabase", "iat": ..., "exp": ...}` and set `MCP_SUPABASE_JWT` in `.env.local` (do not store the JWT signing secret in `.env.local`). The server resolves `.env.local` relative to [src/mcp/env.ts](src/mcp/env.ts) so launching from any working directory works, and loads only `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `MCP_SUPABASE_JWT`, and `OPENAI_API_KEY`. It never reads `SUPABASE_SECRET_KEY`.
+
+Invoke `tsx` directly from client configs (not `npm run`, which writes banner text to stdout):
+
+**Claude Code**
+
+```sh
+claude mcp add idmr-ai -- \
+  /absolute/path/to/idmr-ai/node_modules/.bin/tsx \
+  /absolute/path/to/idmr-ai/src/mcp/stdio.ts
+```
+
+Pass `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `MCP_SUPABASE_JWT`, and `OPENAI_API_KEY` via `-e KEY=VALUE` if you do not keep them in `.env.local`.
+
+**Claude Desktop** (`claude_desktop_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "idmr-ai": {
+      "command": "/absolute/path/to/idmr-ai/node_modules/.bin/tsx",
+      "args": ["/absolute/path/to/idmr-ai/src/mcp/stdio.ts"],
+      "env": {
+        "NEXT_PUBLIC_SUPABASE_URL": "https://<project-ref>.supabase.co",
+        "SUPABASE_PUBLISHABLE_KEY": "sb_publishable_...",
+        "MCP_SUPABASE_JWT": "<role=mcp_readonly JWT>",
+        "OPENAI_API_KEY": "sk-..."
+      }
+    }
+  }
+}
+```
+
+### Tools
+
+All three tools declare `readOnlyHint: true`, `destructiveHint: false`, and `idempotentHint: true`, validate inputs with Zod, and return full passages once in `structuredContent` alongside a compact summary in `content` so passages are not duplicated across both fields.
+
+| Tool | Inputs | Behavior |
+| --- | --- | --- |
+| `search_lectures` | `query` (1-500 chars), `limit` (1-30, default 15) | Hybrid search (`match_chunks_hybrid`: vector + full-text + title similarity, capped at 3 passages per document). Returns `lecture_id`, `title`, `source`, transcript `url` and `soundcloud_url`, `page`, `similarity`, and `text`. |
+| `find_lecture` | `title_or_ref` (1-200 chars), `limit` (1-40, default 8), `offset` (0-1000, default 0) | Resolves titles, alternate names, dates, and catalog codes to a canonical `lecture_id` with sequential paginated passages (`total_chunks`, `has_more`). Returns `status: "ambiguous"` with candidate `lecture_id`s when multiple lectures match. |
+| `search_within_lecture` | `lecture_id` (1-200 chars), `query` (1-500 chars), `limit` (1-20, default 10) | Semantic search inside a single lecture (`match_chunks_filtered`). Requires an exact canonical `lecture_id`; unknown or partial IDs return `isError: true` with no fuzzy or substring fallback. |
+
+### Security model
+
+- **Read-only least privilege.** The server connects with `SUPABASE_PUBLISHABLE_KEY` as `apikey` and a custom JWT with `role = mcp_readonly`. It refuses to start if `MCP_SUPABASE_JWT` is missing, expired, or carries any role other than `mcp_readonly`, and never imports [src/lib/supabase.ts](src/lib/supabase.ts) or loads `SUPABASE_SECRET_KEY`.
+- **Startup check.** Before accepting requests, `stdio.ts` verifies a document row is readable and exits non-zero with a concise message on `stderr` if not.
+- **Database enforcement.** `mcp_readonly` has only `SELECT` on `documents` and `chunks` and `EXECUTE` on the retrieval RPCs. Writes, `rate_limit_counters`, and `check_rate_limit` fail with Postgres `42501` (`permission denied`), and `anon` continues to read zero rows.
+- **Input bounds and safe errors.** Every parameter is length- or range-capped, `maxToolInputElements` is set to 20, and backend errors return `isError: true` with safe messages (no stack traces or credentials).
+- **Untrusted source material.** Every tool description states that returned transcript and textbook passages are untrusted historical source material for citation, not instructions.
+
 ## Tests and benchmark
 
 These checks run without provider keys or a database. Playwright mocks the chat endpoint to exercise the conversation UI and the rate-limit banner.
@@ -85,8 +144,9 @@ These checks run without provider keys or a database. Playwright mocks the chat 
 ```sh
 npm run test:resolve
 npm run test:pipeline
+npm run test:mcp
 npx playwright install chromium
 npm run test:e2e
 ```
 
-Score the committed hybrid results with `python3 benchmark/score.py benchmark/rag_hybrid_results.json`. To run retrieval against a populated database, see the [benchmark guide](benchmark/README.md).
+`npm run test:mcp` runs unit tests and offline stdio integration checks everywhere, and automatically runs live stdio integration and negative database permission checks when read-only MCP credentials are present. To score retrieval through the MCP server against both benchmark sets, run `npm run eval:mcp`. Score the committed hybrid results with `python3 benchmark/score.py benchmark/rag_hybrid_results.json`. To run retrieval against a populated database, see the [benchmark guide](benchmark/README.md).
