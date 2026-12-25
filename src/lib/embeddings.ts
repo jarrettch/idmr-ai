@@ -3,8 +3,15 @@ import { embedMany, embed } from "ai";
 
 const embeddingModel = openai.embedding("text-embedding-3-small");
 
-export async function getEmbedding(text: string): Promise<number[]> {
-  const { embedding } = await embed({ model: embeddingModel, value: text });
+export async function getEmbedding(
+  text: string,
+  options?: { abortSignal?: AbortSignal }
+): Promise<number[]> {
+  const { embedding } = await embed({
+    model: embeddingModel,
+    value: text,
+    ...(options?.abortSignal ? { abortSignal: options.abortSignal } : {}),
+  });
   return embedding;
 }
 

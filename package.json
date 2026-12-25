@@ -14,9 +14,12 @@
     "preview:strip": "tsx scripts/preview-strip.ts",
     "test:e2e": "playwright test",
     "test:live-pipeline": "tsx scripts/check-live-pipeline.ts",
+    "test:mcp": "tsx --test src/mcp/__tests__/*.test.ts",
     "test:pipeline": "tsx scripts/check-pipeline.ts",
     "test:resolve": "tsx scripts/check-resolve.ts",
+    "mcp:start": "tsx src/mcp/stdio.ts",
     "eval:cache-embeddings": "tsx benchmark/cache-embeddings.ts",
+    "eval:mcp": "tsx benchmark/eval-mcp.ts",
     "eval:retrieval": "tsx benchmark/eval-retrieval.ts"
   },
   "dependencies": {
@@ -26,6 +29,7 @@
     "@ai-sdk/react": "^3.0.61",
     "@langfuse/otel": "^6.2.0",
     "@langfuse/tracing": "^6.2.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/sdk-trace-node": "^2.12.1",
     "@supabase/supabase-js": "^2.93.2",
@@ -37,7 +41,8 @@
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "tailwindcss": "^4.1.18",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@playwright/test": "^1.61.1",

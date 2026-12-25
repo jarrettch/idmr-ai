@@ -472,28 +472,72 @@ begin
 end;
 $$;
 
--- Only the server may spend the budget. PostgREST grants execute to PUBLIC by
--- default, which would let a leaked publishable key burn counters.
-revoke execute on function check_rate_limit(text, int, int, int) from anon, authenticated;
+-- Only the server may spend the budget. Postgres grants execute to PUBLIC by
+-- default, so revoke from PUBLIC (which covers new roles like mcp_readonly)
+-- as well as anon/authenticated, and grant explicitly to service_role.
+revoke execute on function public.check_rate_limit(text, int, int, int)
+  from public, anon, authenticated;
+grant execute on function public.check_rate_limit(text, int, int, int)
+  to service_role;
 
 -- ============================================================================
--- Row Level Security
+-- Row Level Security and read-only MCP role
 -- ============================================================================
 --
--- The chat route runs server-side with the Secret key, which bypasses RLS.
--- We enable RLS with NO policies on every table, which means:
---   - Server (Secret key)        → full access (bypasses RLS)
---   - Browser (Publishable key)  → zero access (no policy = deny)
+-- Three PostgREST roles interact with this schema:
+--   - service_role (Secret key)       -> full access (bypasses RLS)
+--   - mcp_readonly (custom JWT role)  -> SELECT on documents/chunks and
+--                                        EXECUTE on the four retrieval RPCs
+--   - anon (Publishable key alone)    -> zero access (no policy = deny)
 --
--- This locks down the ingestion-only tables so a leaked publishable key
--- can't exfiltrate the corpus, and keeps the rate-limit counters out of
--- reach of the clients they are counting.
+-- Keeping anon at zero access stops a leaked publishable key from reading the
+-- corpus or touching rate_limit_counters. The MCP server authenticates with
+-- the publishable key plus a custom JWT signed with role = 'mcp_readonly'.
 
 alter table documents            enable row level security;
 alter table chunks               enable row level security;
 alter table rate_limit_counters  enable row level security;
 
--- (No policies on these tables — intentional.)
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'mcp_readonly') then
+    create role mcp_readonly nologin noinherit;
+  end if;
+end
+$$;
+
+grant mcp_readonly to authenticator;
+grant usage on schema public to mcp_readonly;
+
+do $$
+begin
+  if exists (select 1 from pg_namespace where nspname = 'extensions') then
+    execute 'grant usage on schema extensions to mcp_readonly';
+  end if;
+end
+$$;
+
+revoke all on table public.documents, public.chunks, public.rate_limit_counters from mcp_readonly;
+grant select on table public.documents, public.chunks to mcp_readonly;
+
+grant execute on function public.match_chunks(vector, int, float) to mcp_readonly;
+grant execute on function public.match_chunks_hybrid(vector, text, int, int, int, int, float, float, float, float) to mcp_readonly;
+grant execute on function public.match_chunks_filtered(vector, text, int, float) to mcp_readonly;
+grant execute on function public.chunks_by_title(text, int) to mcp_readonly;
+
+revoke execute on function public.check_rate_limit(text, int, int, int) from mcp_readonly;
+
+drop policy if exists "mcp_readonly read documents" on public.documents;
+create policy "mcp_readonly read documents"
+  on public.documents for select
+  to mcp_readonly
+  using (true);
+
+drop policy if exists "mcp_readonly read chunks" on public.chunks;
+create policy "mcp_readonly read chunks"
+  on public.chunks for select
+  to mcp_readonly
+  using (true);
 
 -- ============================================================================
 -- Future tables (auth + chat history) — placeholders, uncomment when ready

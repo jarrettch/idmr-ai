@@ -7,6 +7,7 @@ Scores the app's retrieval against the legacy idmr.net keyword search on the 30-
 ```
 npm run eval:cache-embeddings   # local only, when queries are added or changed
 npm run eval:retrieval          # runs tuning (30) + held-out (15) against Supabase
+npm run eval:mcp                # runs the same 45 queries through the MCP stdio server
 ```
 
 `eval:retrieval` enforces `>= 30/30` on `benchmark.json` and `>= 14/15` on `heldout.json`, and prints an informational page-level hit rate for topic-specific textbook queries.
