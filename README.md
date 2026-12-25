@@ -86,7 +86,37 @@ This repo includes a read-only Model Context Protocol (MCP) server built with `@
 
 Apply [supabase/schema.sql](supabase/schema.sql) in the Supabase SQL Editor. It creates a `mcp_readonly` Postgres role granted to `authenticator` with `SELECT` on `documents` and `chunks`, `EXECUTE` on the four retrieval RPCs, and RLS policies scoped only to `mcp_readonly`. The `anon` role remains at zero access, and `check_rate_limit` is revoked from `PUBLIC`, `anon`, `authenticated`, and `mcp_readonly` while remaining granted to `service_role`.
 
-Mint a JWT signed with your Supabase project's Legacy JWT Secret containing `{"role": "mcp_readonly", "iss": "supabase", "iat": ..., "exp": ...}` and set `MCP_SUPABASE_JWT` in `.env.local` (do not store the JWT signing secret in `.env.local`). The server resolves `.env.local` relative to [src/mcp/env.ts](src/mcp/env.ts) so launching from any working directory works, and loads only `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `MCP_SUPABASE_JWT`, and `OPENAI_API_KEY`. It never reads `SUPABASE_SECRET_KEY`.
+Mint a JWT with `role = mcp_readonly` and set `MCP_SUPABASE_JWT` in `.env.local` (do not store any JWT signing secret or private key in `.env.local`). The server resolves `.env.local` relative to [src/mcp/env.ts](src/mcp/env.ts) so launching from any working directory works, and loads only `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `MCP_SUPABASE_JWT`, and `OPENAI_API_KEY`. It never reads `SUPABASE_SECRET_KEY`.
+
+**Minting with the Legacy HS256 JWT Secret**
+
+Copy the Legacy JWT Secret from Supabase Dashboard (**Project Settings > JWT Keys**) and pipe it through stdin with hidden input so it never lands in shell history or `.env.local` (example sets a 90-day expiry):
+
+```zsh
+IFS= read -rs 'JWT_SECRET?Legacy JWT Secret: ' && echo && printf '%s' "$JWT_SECRET" | node -e '
+const crypto = require("node:crypto");
+const secret = require("node:fs").readFileSync(0, "utf8").trim();
+const b64u = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+const now = Math.floor(Date.now() / 1000);
+const h = b64u({ alg: "HS256", typ: "JWT" });
+const p = b64u({ role: "mcp_readonly", iss: "supabase", iat: now, exp: now + 60 * 60 * 24 * 90 });
+const s = crypto.createHmac("sha256", secret).update(`${h}.${p}`).digest("base64url");
+console.log(`MCP_SUPABASE_JWT=${h}.${p}.${s}`);
+' && unset JWT_SECRET
+```
+
+**Using an imported ES256 signing key (recommended when migrating off Legacy HS256)**
+
+1. Generate a P-256 signing keypair locally with `supabase gen signing-key --algorithm ES256` (or OpenSSL/Node JWK generation) and keep the private key in a local secret manager, never in `.env.local` or git.
+2. Import that key under Supabase Dashboard (**Project Settings > JWT Signing Keys**) so Supabase publishes its public JWK to the project JWKS and PostgREST verifies tokens signed by it.
+3. Mint `MCP_SUPABASE_JWT` with header `{"alg": "ES256", "typ": "JWT", "kid": "<imported-key-id>"}` and payload `{"role": "mcp_readonly", "iss": "supabase", "iat": <now>, "exp": <expiry>}` signed with your local ES256 private key.
+4. Once verified, you can revoke the Legacy JWT Secret in **Project Settings > JWT Signing Keys**.
+
+**Expiry, renewal, and revocation**
+
+- **Expiry and renewal.** `src/mcp/db.ts` checks `exp` on startup and rejects expired tokens with an error on `stderr`. To renew, mint a fresh JWT with a new `exp`, update `MCP_SUPABASE_JWT` in `.env.local` (or your MCP client config), and restart the MCP client.
+- **Revocation.** JWTs are stateless, so invalidating a leaked token before `exp` requires revoking the signing key that issued it in **Project Settings > JWT Signing Keys**. For an immediate kill switch while rotating keys, run `revoke mcp_readonly from authenticator;` in the SQL Editor to block all `mcp_readonly` tokens at PostgREST.
+- **Legacy secret caveat.** Revoking the Legacy JWT Secret immediately breaks all legacy-signed tokens (including any `MCP_SUPABASE_JWT` signed with HS256 and any legacy `eyJ...` API keys). Migrate and verify ES256-signed tokens before revoking the legacy secret.
 
 Invoke `tsx` directly from client configs (not `npm run`, which writes banner text to stdout):
 
@@ -126,7 +156,7 @@ All three tools declare `readOnlyHint: true`, `destructiveHint: false`, and `ide
 | Tool | Inputs | Behavior |
 | --- | --- | --- |
 | `search_lectures` | `query` (1-500 chars), `limit` (1-30, default 15) | Hybrid search (`match_chunks_hybrid`: vector + full-text + title similarity, capped at 3 passages per document). Returns `lecture_id`, `title`, `source`, transcript `url` and `soundcloud_url`, `page`, `similarity`, and `text`. |
-| `find_lecture` | `title_or_ref` (1-200 chars), `limit` (1-40, default 8), `offset` (0-1000, default 0) | Resolves titles, alternate names, dates, and catalog codes to a canonical `lecture_id` with sequential paginated passages (`total_chunks`, `has_more`). Returns `status: "ambiguous"` with candidate `lecture_id`s when multiple lectures match. |
+| `find_lecture` | `title_or_ref` (1-200 chars), `limit` (1-40, default 8), `offset` (0-100000, default 0) | Resolves titles, alternate names, dates, and catalog codes to a canonical `lecture_id` with sequential paginated passages (`total_chunks`, `has_more`). Returns empty `segments` with `has_more: false` when `offset >= total_chunks`, and `status: "ambiguous"` with candidate `lecture_id`s when multiple lectures match. |
 | `search_within_lecture` | `lecture_id` (1-200 chars), `query` (1-500 chars), `limit` (1-20, default 10) | Semantic search inside a single lecture (`match_chunks_filtered`). Requires an exact canonical `lecture_id`; unknown or partial IDs return `isError: true` with no fuzzy or substring fallback. |
 
 ### Security model
