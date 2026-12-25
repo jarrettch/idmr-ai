@@ -232,3 +232,51 @@ test("sending a message titles the conversation and persists across reload", asy
   await expect(page.getByText("What is the carnal mind exactly here")).toBeVisible();
   await expect(page.getByText("Mocked reply.")).toBeVisible();
 });
+
+test("shows the non-dismissible notice before and after sending a message", async ({
+  page,
+}) => {
+  const noticeText =
+    "Unofficial AI tool. Answers can be wrong, so check the linked source. Chats are logged to improve it.";
+
+  await mockChat(page, "Mocked reply.");
+  await page.goto("/");
+
+  const notice = page.getByTestId("chat-notice");
+  const form = page.locator("form");
+
+  // Visible on the empty screen, below the form, with no dismiss button.
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText(noticeText);
+  await expect(notice.getByRole("button")).toHaveCount(0);
+
+  // Send a message and confirm the notice stays visible below the form.
+  await page
+    .getByPlaceholder("Ask about IDMR teachings...")
+    .fill("What is the purpose of Yahweh?");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  await expect(page.getByText("Mocked reply.")).toBeVisible();
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText(noticeText);
+
+  // Verify layout on both desktop and 375px mobile viewports: notice sits below
+  // the form, both stay inside the viewport, and there is no horizontal scroll.
+  for (const viewport of [
+    { width: 1280, height: 800 },
+    { width: 375, height: 667 },
+  ]) {
+    await page.setViewportSize(viewport);
+    const formBox = await form.boundingBox();
+    const noticeBox = await notice.boundingBox();
+    expect(formBox).not.toBeNull();
+    expect(noticeBox).not.toBeNull();
+    expect(noticeBox!.y).toBeGreaterThanOrEqual(formBox!.y + formBox!.height);
+    expect(noticeBox!.y + noticeBox!.height).toBeLessThanOrEqual(viewport.height);
+
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth
+    );
+    expect(overflow).toBe(false);
+  }
+});
