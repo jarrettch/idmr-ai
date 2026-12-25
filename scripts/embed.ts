@@ -20,7 +20,7 @@ interface Chunk {
   content: string;
   source: "transcript" | "textbook";
   title: string;
-  speaker?: string;
+  speaker?: string | null;
   date?: string | null;
   url?: string;
   chunk_index: number;

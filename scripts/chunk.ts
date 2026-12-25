@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync, readdirSync } from "fs";
 import { join, dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import { shouldIncludeDocument } from "./document-policy";
+import { extractTranscriptMetadata } from "./extract-metadata";
 import { stripBoilerplate } from "./strip-boilerplate";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -25,7 +26,7 @@ interface TextbookPage {
 export interface Chunk {
   source: string;
   title: string;
-  speaker?: string;
+  speaker?: string | null;
   date?: string | null;
   url?: string;
   page?: number;
@@ -149,14 +150,18 @@ export function chunkTranscript(data: TranscriptSource): Chunk[] {
     return [];
   }
 
+  // Derive canonical speaker and date from the transcript header + reviewed
+  // overrides rather than trusting scraped raw.speaker / raw.date fields.
+  const { speaker, date } = extractTranscriptMetadata(data.title, data.content);
+
   // Remove transcription boilerplate (convention notes, scaffolding) before
   // chunking so it can't pollute retrieval. See scripts/strip-boilerplate.ts.
   const { cleaned } = stripBoilerplate(data.content);
   return chunkText(cleaned).map((content, chunk_index) => ({
     source: "transcript",
     title: data.title,
-    speaker: data.speaker,
-    date: data.date,
+    speaker,
+    date,
     url: data.url,
     chunk_index,
     content,
