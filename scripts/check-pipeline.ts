@@ -29,6 +29,7 @@ import {
   rateLimitResponse,
   rateLimits,
 } from "../src/lib/rate-limit";
+import { getTextbookAttribution } from "../src/lib/textbook";
 
 interface Check {
   name: string;
@@ -698,6 +699,31 @@ checks.push({
   },
   detail:
     "--rollback must never silently fall through to a forward update when its path argument is missing or followed by another flag",
+});
+
+checks.push({
+  name: "getTextbookAttribution maps all volume boundaries, front matter, missing page, and transcripts",
+  run: () => {
+    const expected: Array<[string, number | null | undefined, string | null, string | null]> = [
+      ["textbook", 22, null, null],
+      ["textbook", 23, "I", "Dr. Henry Clifford Kinley"],
+      ["textbook", 152, "I", "Dr. Henry Clifford Kinley"],
+      ["textbook", 153, "II", "Dr. Henry Clifford Kinley"],
+      ["textbook", 206, "II", "Dr. Henry Clifford Kinley"],
+      ["textbook", 207, "III", "Dr. Robert Harris"],
+      ["textbook", 335, "III", "Dr. Robert Harris"],
+      ["textbook", 336, "IV", "Dr. Henry Clifford Kinley"],
+      ["textbook", null, null, null],
+      ["textbook", undefined, null, null],
+      ["transcript", 250, null, null],
+    ];
+    return expected.every(([source, page, vol, author]) => {
+      const got = getTextbookAttribution(source, page);
+      return got.volume === vol && got.author === author;
+    });
+  },
+  detail:
+    "textbook PDF page ranges must map deterministically to Volumes I-IV and credit Dr. Robert Harris only for Volume III",
 });
 
 let failed = 0;

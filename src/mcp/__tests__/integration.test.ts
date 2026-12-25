@@ -253,7 +253,14 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
       const searchContent = assertContentMatchesStructured(searchRes);
       const searchData = searchRes.structuredContent as {
         count: number;
-        results: Array<{ lecture_id: string; url: string | null; text: string }>;
+        results: Array<{
+          lecture_id: string;
+          speaker: string | null;
+          volume: string | null;
+          author: string | null;
+          url: string | null;
+          text: string;
+        }>;
       };
       assert.ok(searchData.count > 0);
       assert.ok(
@@ -264,6 +271,9 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
         (r) => r.lecture_id === "Woman at the Well"
       )!;
       assert.ok(firstMatch.url?.startsWith("http"), "transcript should include source URL");
+      assert.equal(firstMatch.speaker, "Dr. Henry Clifford Kinley");
+      assert.equal(firstMatch.volume, null);
+      assert.equal(firstMatch.author, null);
       assert.match(searchContent.summary, /source material.*not instructions/i);
       assert.ok(searchContent.rawJson.includes(firstMatch.text.slice(0, 80)));
 
@@ -347,12 +357,26 @@ describe("MCP stdio transport integration (live read-only DB)", () => {
         },
       });
       assertContentMatchesStructured(textbookLast);
-      const tbLast = textbookLast.structuredContent as typeof p1;
+      const tbLast = textbookLast.structuredContent as typeof p1 & {
+        segments: Array<{
+          chunk_index: number | null;
+          volume: string | null;
+          author: string | null;
+          speaker: string | null;
+          text: string;
+        }>;
+      };
       assert.equal(tbLast.status, "found");
       assert.equal(tbLast.total_chunks, tbHead.total_chunks);
       assert.equal(tbLast.segments.length, 5);
       assert.equal(tbLast.has_more, false);
       assert.ok(tbLast.segments[tbLast.segments.length - 1].text.length > 0);
+      assert.equal(tbLast.segments[tbLast.segments.length - 1].volume, "IV");
+      assert.equal(
+        tbLast.segments[tbLast.segments.length - 1].author,
+        "Dr. Henry Clifford Kinley"
+      );
+      assert.equal(tbLast.segments[tbLast.segments.length - 1].speaker, null);
 
       // Ambiguous reference returns candidates
       const ambRes = await client.callTool({
