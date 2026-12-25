@@ -29,7 +29,7 @@ export function defaultEnvLocalPath(): string {
  */
 export function loadMcpEnv(
   envFilePath: string = defaultEnvLocalPath(),
-  targetEnv: NodeJS.ProcessEnv = process.env
+  targetEnv: Record<string, string | undefined> = process.env
 ): { loadedKeys: McpAllowedEnvKey[]; envFilePath: string; found: boolean } {
   if (!existsSync(envFilePath)) {
     return { loadedKeys: [], envFilePath, found: false };

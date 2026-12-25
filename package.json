@@ -14,9 +14,12 @@
     "preview:strip": "tsx scripts/preview-strip.ts",
     "test:e2e": "playwright test",
     "test:live-pipeline": "tsx scripts/check-live-pipeline.ts",
+    "test:mcp": "tsx --test src/mcp/__tests__/*.test.ts",
     "test:pipeline": "tsx scripts/check-pipeline.ts",
     "test:resolve": "tsx scripts/check-resolve.ts",
+    "mcp:start": "tsx src/mcp/stdio.ts",
     "eval:cache-embeddings": "tsx benchmark/cache-embeddings.ts",
+    "eval:mcp": "tsx benchmark/eval-mcp.ts",
     "eval:retrieval": "tsx benchmark/eval-retrieval.ts"
   },
   "dependencies": {

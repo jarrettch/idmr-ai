@@ -57,7 +57,7 @@ export function inspectMcpJwt(token: string, nowSeconds = Math.floor(Date.now() 
  * Never reads or falls back to `SUPABASE_SECRET_KEY`.
  */
 export function createReadOnlySupabaseClient(
-  env: NodeJS.ProcessEnv = process.env
+  env: Record<string, string | undefined> = process.env
 ): SupabaseClient {
   const url = env.NEXT_PUBLIC_SUPABASE_URL?.trim();
   const publishableKey = env.SUPABASE_PUBLISHABLE_KEY?.trim();

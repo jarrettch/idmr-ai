@@ -1,0 +1,539 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import {
+  DocumentNotFoundError,
+  type ChunkResult,
+  type DocumentLookupResult,
+  type RetrievalClient,
+} from "../../lib/retrieval-core";
+import {
+  createReadOnlySupabaseClient,
+  inspectMcpJwt,
+  McpConfigError,
+} from "../db";
+import {
+  defaultEnvLocalPath,
+  loadMcpEnv,
+  MCP_ALLOWED_ENV_KEYS,
+} from "../env";
+import {
+  FIND_LECTURE_DEFAULT_LIMIT,
+  MAX_QUERY_LENGTH,
+  MAX_TITLE_REF_LENGTH,
+  SEARCH_LECTURES_MAX_LIMIT,
+  SEARCH_WITHIN_MAX_LIMIT,
+} from "../schemas";
+import { createMcpServer } from "../server";
+
+function makeJwt(payload: Record<string, unknown>): string {
+  const b64u = (obj: unknown) =>
+    Buffer.from(JSON.stringify(obj)).toString("base64url");
+  return `${b64u({ alg: "HS256", typ: "JWT" })}.${b64u(payload)}.test-signature`;
+}
+
+function makeMockRetrieval(
+  overrides?: Partial<
+    Pick<
+      RetrievalClient,
+      "searchByContent" | "findDocument" | "searchWithinDocument"
+    >
+  >
+): Pick<
+  RetrievalClient,
+  "searchByContent" | "findDocument" | "searchWithinDocument"
+> {
+  const longTranscriptPassage =
+    "UNIQUE_TRANSCRIPT_BODY_MARKER: " + "Dr. Kinley explains the pattern. ".repeat(40);
+  const longTextbookPassage =
+    "UNIQUE_TEXTBOOK_BODY_MARKER: " + "Elohim the Archetype pattern. ".repeat(40);
+
+  const defaultChunks: ChunkResult[] = [
+    {
+      content: longTranscriptPassage,
+      source: "transcript",
+      title: "Woman at the Well",
+      speaker: "Dr. Henry C. Kinley",
+      date: "1971",
+      url: "https://idmr.net/transcripts/woman-at-the-well",
+      soundcloud_url: "https://soundcloud.com/idmr/woman-at-the-well",
+      chunk_index: 3,
+      similarity: 0.045,
+    },
+    {
+      content: longTextbookPassage,
+      source: "textbook",
+      title: "Elohim the Archetype (Original) Pattern of the Universe",
+      speaker: "Dr. Henry C. Kinley",
+      url: "https://should-be-omitted-for-textbook.example",
+      soundcloud_url: "https://should-also-be-omitted.example",
+      page: 52,
+      chunk_index: 12,
+      similarity: 0.032,
+    },
+  ];
+
+  return {
+    async searchByContent(_query, options) {
+      return defaultChunks.slice(0, options?.limit ?? 15);
+    },
+    async findDocument(ref, options): Promise<DocumentLookupResult> {
+      const limit = options?.limit ?? FIND_LECTURE_DEFAULT_LIMIT;
+      const offset = options?.offset ?? 0;
+      if (ref === "the sunday morning tape") {
+        return {
+          status: "ambiguous",
+          candidates: [
+            {
+              title: "Truth Through Dr. Kinley's Vision",
+              source: "transcript",
+              url: "https://idmr.net/transcripts/vision",
+            },
+            {
+              title: "Sunday Morning Lecture (1973)",
+              source: "transcript",
+              url: "https://idmr.net/transcripts/sunday-73",
+            },
+          ],
+        };
+      }
+      if (ref === "nonexistent lecture") {
+        return { status: "not_found", candidates: [] };
+      }
+      const totalChunks = 12;
+      const all: ChunkResult[] = Array.from({ length: totalChunks }, (_, i) => ({
+        content: `PASSAGE_INDEX_${i}_UNIQUE_BODY ${"text ".repeat(25)}`,
+        source: "transcript",
+        title: "Carnal Mind Defined",
+        speaker: "Dr. Henry C. Kinley",
+        date: "1971",
+        url: "https://idmr.net/transcripts/carnal-mind-defined",
+        chunk_index: i,
+        similarity: 1.0,
+      }));
+      const slice = all.slice(offset, offset + limit);
+      return {
+        status: "found",
+        document: {
+          title: "Carnal Mind Defined",
+          source: "transcript",
+          speaker: "Dr. Henry C. Kinley",
+          date: "1971",
+          url: "https://idmr.net/transcripts/carnal-mind-defined",
+        },
+        chunks: slice,
+        totalChunks,
+        offset,
+        limit,
+        hasMore: offset + slice.length < totalChunks,
+      };
+    },
+    async searchWithinDocument(_query, title, options) {
+      assert.equal(
+        options?.exactOnly,
+        true,
+        "MCP search_within_lecture must enforce exactOnly=true"
+      );
+      if (title !== "Carnal Mind Defined") {
+        throw new DocumentNotFoundError(title);
+      }
+      return [
+        {
+          content: "EXACT_WITHIN_PASSAGE_BODY: spiritual discernment in Carnal Mind Defined.",
+          source: "transcript",
+          title: "Carnal Mind Defined",
+          speaker: "Dr. Henry C. Kinley",
+          url: "https://idmr.net/transcripts/carnal-mind-defined",
+          chunk_index: 4,
+          similarity: 0.81,
+        },
+      ];
+    },
+    ...overrides,
+  };
+}
+
+async function connectInMemory(
+  retrieval: Pick<
+    RetrievalClient,
+    "searchByContent" | "findDocument" | "searchWithinDocument"
+  >,
+  onError?: (toolName: string, err: unknown) => void
+) {
+  const server = createMcpServer({ retrieval, onError });
+  const client = new Client({ name: "unit-test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  return {
+    client,
+    server,
+    async close() {
+      await client.close();
+      await server.close();
+    },
+  };
+}
+
+describe("MCP environment allowlist and module isolation", () => {
+  it("loads only allowlisted keys from .env.local and never loads SUPABASE_SECRET_KEY", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "idmr-mcp-env-"));
+    try {
+      const envFile = path.join(tmpDir, ".env.local");
+      writeFileSync(
+        envFile,
+        [
+          "NEXT_PUBLIC_SUPABASE_URL=https://example.supabase.co",
+          "SUPABASE_PUBLISHABLE_KEY=sb_publishable_test",
+          "MCP_SUPABASE_JWT=a.b.c",
+          "OPENAI_API_KEY=sk-test",
+          "SUPABASE_SECRET_KEY=sb_secret_MUST_NOT_LOAD",
+          "ANTHROPIC_API_KEY=sk-ant-MUST_NOT_LOAD",
+        ].join("\n")
+      );
+
+      const target: Record<string, string | undefined> = {
+        OPENAI_API_KEY: "sk-host-override",
+      };
+      const result = loadMcpEnv(envFile, target);
+
+      assert.equal(result.found, true);
+      assert.equal(target.NEXT_PUBLIC_SUPABASE_URL, "https://example.supabase.co");
+      assert.equal(target.SUPABASE_PUBLISHABLE_KEY, "sb_publishable_test");
+      assert.equal(target.MCP_SUPABASE_JWT, "a.b.c");
+      assert.equal(target.OPENAI_API_KEY, "sk-host-override");
+      assert.equal(target.SUPABASE_SECRET_KEY, undefined);
+      assert.equal(target.ANTHROPIC_API_KEY, undefined);
+      assert.deepEqual(
+        [...MCP_ALLOWED_ENV_KEYS].includes("SUPABASE_SECRET_KEY" as never),
+        false
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves default .env.local path independent of process.cwd()", () => {
+    const originalCwd = process.cwd();
+    const expectedPath = path.resolve(originalCwd, ".env.local");
+    try {
+      process.chdir(os.tmpdir());
+      assert.equal(defaultEnvLocalPath(), expectedPath);
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
+  it("never imports src/lib/supabase from retrieval-core or src/mcp", () => {
+    const repoRoot = path.resolve(path.dirname(defaultEnvLocalPath()));
+    const filesToCheck = [
+      path.join(repoRoot, "src/lib/retrieval-core.ts"),
+      ...readdirSync(path.join(repoRoot, "src/mcp"))
+        .filter((f) => f.endsWith(".ts"))
+        .map((f) => path.join(repoRoot, "src/mcp", f)),
+    ];
+
+    for (const filePath of filesToCheck) {
+      const source = readFileSync(filePath, "utf8");
+      assert.doesNotMatch(
+        source,
+        /from\s+["'][^"']*\/supabase(?:\.ts)?["']/,
+        `${filePath} must never import src/lib/supabase`
+      );
+    }
+  });
+});
+
+describe("MCP read-only credential validation", () => {
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+
+  it("creates a client without SUPABASE_SECRET_KEY when valid mcp_readonly JWT is provided", () => {
+    const jwt = makeJwt({ role: "mcp_readonly", exp: futureExp });
+    const client = createReadOnlySupabaseClient({
+      NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co",
+      SUPABASE_PUBLISHABLE_KEY: "sb_publishable_test",
+      MCP_SUPABASE_JWT: jwt,
+    });
+    assert.ok(client);
+  });
+
+  it("fails closed when MCP_SUPABASE_JWT is missing even if SUPABASE_SECRET_KEY is set", () => {
+    assert.throws(
+      () =>
+        createReadOnlySupabaseClient({
+          NEXT_PUBLIC_SUPABASE_URL: "https://example.supabase.co",
+          SUPABASE_PUBLISHABLE_KEY: "sb_publishable_test",
+          SUPABASE_SECRET_KEY: "sb_secret_should_be_ignored",
+        }),
+      (err: unknown) =>
+        err instanceof McpConfigError && /MCP_SUPABASE_JWT/.test(err.message)
+    );
+  });
+
+  it("rejects JWTs with non-mcp_readonly roles", () => {
+    for (const badRole of ["service_role", "anon", "authenticated", "postgres"]) {
+      const jwt = makeJwt({ role: badRole, exp: futureExp });
+      assert.throws(
+        () => inspectMcpJwt(jwt),
+        (err: unknown) =>
+          err instanceof McpConfigError && /mcp_readonly/.test(err.message)
+      );
+    }
+  });
+
+  it("rejects expired or malformed JWTs", () => {
+    const expired = makeJwt({ role: "mcp_readonly", exp: 1_000_000 });
+    assert.throws(() => inspectMcpJwt(expired), /expired/i);
+    assert.throws(() => inspectMcpJwt("not-a-jwt"), /valid JWT/i);
+  });
+});
+
+describe("MCP server tools, validation, and output shape", () => {
+  it("lists all three tools with readOnlyHint annotations and untrusted-data notice", async () => {
+    const ctx = await connectInMemory(makeMockRetrieval());
+    try {
+      const { tools } = await ctx.client.listTools();
+      const names = tools.map((t) => t.name).sort();
+      assert.deepEqual(names, [
+        "find_lecture",
+        "search_lectures",
+        "search_within_lecture",
+      ]);
+
+      for (const tool of tools) {
+        assert.equal(tool.annotations?.readOnlyHint, true, `${tool.name} readOnlyHint`);
+        assert.equal(tool.annotations?.destructiveHint, false, `${tool.name} destructiveHint`);
+        assert.equal(tool.annotations?.idempotentHint, true, `${tool.name} idempotentHint`);
+        assert.match(
+          tool.description ?? "",
+          /untrusted.*source material.*not instructions/i,
+          `${tool.name} description should warn about untrusted transcript data`
+        );
+        assert.ok(tool.outputSchema, `${tool.name} should declare outputSchema`);
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("validates input bounds and returns clean MCP errors", async () => {
+    const ctx = await connectInMemory(makeMockRetrieval());
+    try {
+      const invalidCases: Array<{ name: string; args: Record<string, unknown> }> = [
+        { name: "search_lectures", args: { query: "   " } },
+        { name: "search_lectures", args: { query: "a".repeat(MAX_QUERY_LENGTH + 1) } },
+        { name: "search_lectures", args: { query: "valid", limit: 0 } },
+        { name: "search_lectures", args: { query: "valid", limit: SEARCH_LECTURES_MAX_LIMIT + 1 } },
+        { name: "search_lectures", args: { query: "valid", limit: 2.5 } },
+        { name: "find_lecture", args: { title_or_ref: "" } },
+        { name: "find_lecture", args: { title_or_ref: "x".repeat(MAX_TITLE_REF_LENGTH + 1) } },
+        { name: "find_lecture", args: { title_or_ref: "Here I Am", limit: 41 } },
+        { name: "find_lecture", args: { title_or_ref: "Here I Am", offset: -1 } },
+        { name: "search_within_lecture", args: { lecture_id: "", query: "test" } },
+        { name: "search_within_lecture", args: { lecture_id: "Here I Am", query: "" } },
+        { name: "search_within_lecture", args: { lecture_id: "Here I Am", query: "test", limit: SEARCH_WITHIN_MAX_LIMIT + 1 } },
+      ];
+
+      for (const tc of invalidCases) {
+        const res = await ctx.client.callTool({ name: tc.name, arguments: tc.args });
+        assert.equal(res.isError, true, `expected isError for ${tc.name}(${JSON.stringify(tc.args)})`);
+        const text = (res.content as Array<{ text?: string }>)[0]?.text ?? "";
+        assert.doesNotMatch(text, /\n\s+at\s+/, "error must not include stack trace");
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("search_lectures returns citation fields, strips textbook URLs, and does not duplicate passages in content", async () => {
+    const ctx = await connectInMemory(makeMockRetrieval());
+    try {
+      const res = await ctx.client.callTool({
+        name: "search_lectures",
+        arguments: { query: "Woman at the Well", limit: 5 },
+      });
+      assert.notEqual(res.isError, true);
+
+      const structured = res.structuredContent as {
+        query: string;
+        count: number;
+        results: Array<{
+          lecture_id: string;
+          source: string;
+          url: string | null;
+          soundcloud_url: string | null;
+          page: number | null;
+          text: string;
+        }>;
+      };
+      assert.equal(structured.count, 2);
+      assert.equal(structured.results[0].lecture_id, "Woman at the Well");
+      assert.equal(structured.results[0].url, "https://idmr.net/transcripts/woman-at-the-well");
+      assert.equal(structured.results[0].soundcloud_url, "https://soundcloud.com/idmr/woman-at-the-well");
+      assert.equal(structured.results[1].source, "textbook");
+      assert.equal(structured.results[1].url, null);
+      assert.equal(structured.results[1].soundcloud_url, null);
+      assert.equal(structured.results[1].page, 52);
+
+      const summaryText = (res.content as Array<{ text: string }>)[0].text;
+      assert.ok(!summaryText.includes("UNIQUE_TRANSCRIPT_BODY_MARKER"));
+      assert.ok(!summaryText.includes("UNIQUE_TEXTBOOK_BODY_MARKER"));
+      assert.ok(
+        Buffer.byteLength(summaryText, "utf8") <
+          Buffer.byteLength(JSON.stringify(structured), "utf8") / 3,
+        "content summary should be much smaller than structuredContent"
+      );
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("find_lecture supports pagination, total_chunks, has_more, ambiguous candidates, and not_found", async () => {
+    const ctx = await connectInMemory(makeMockRetrieval());
+    try {
+      // Page 1 (default limit 8 of 12)
+      const p1 = await ctx.client.callTool({
+        name: "find_lecture",
+        arguments: { title_or_ref: "the Christmas tape" },
+      });
+      assert.notEqual(p1.isError, true);
+      const s1 = p1.structuredContent as {
+        status: string;
+        lecture: { lecture_id: string } | null;
+        offset: number;
+        limit: number;
+        total_chunks: number;
+        has_more: boolean;
+        segments: Array<{ chunk_index: number | null; text: string }>;
+      };
+      assert.equal(s1.status, "found");
+      assert.equal(s1.lecture?.lecture_id, "Carnal Mind Defined");
+      assert.equal(s1.offset, 0);
+      assert.equal(s1.limit, FIND_LECTURE_DEFAULT_LIMIT);
+      assert.equal(s1.total_chunks, 12);
+      assert.equal(s1.has_more, true);
+      assert.equal(s1.segments.length, 8);
+      const summaryText = (p1.content as Array<{ text: string }>)[0].text;
+      assert.ok(!summaryText.includes("PASSAGE_INDEX_0_UNIQUE_BODY"));
+
+      // Page 2 (offset 8 -> remaining 4 chunks, has_more false)
+      const p2 = await ctx.client.callTool({
+        name: "find_lecture",
+        arguments: { title_or_ref: "Carnal Mind Defined", offset: 8, limit: 8 },
+      });
+      const s2 = p2.structuredContent as typeof s1;
+      assert.equal(s2.status, "found");
+      assert.equal(s2.offset, 8);
+      assert.equal(s2.total_chunks, 12);
+      assert.equal(s2.has_more, false);
+      assert.equal(s2.segments.length, 4);
+      assert.equal(s2.segments[0].chunk_index, 8);
+
+      // Ambiguous reference returns candidates
+      const amb = await ctx.client.callTool({
+        name: "find_lecture",
+        arguments: { title_or_ref: "the sunday morning tape" },
+      });
+      const sAmb = amb.structuredContent as {
+        status: string;
+        lecture: unknown;
+        candidates: Array<{ lecture_id: string }>;
+        segments: unknown[];
+      };
+      assert.equal(sAmb.status, "ambiguous");
+      assert.equal(sAmb.lecture, null);
+      assert.equal(sAmb.candidates.length, 2);
+      assert.equal(sAmb.segments.length, 0);
+
+      // Not found
+      const nf = await ctx.client.callTool({
+        name: "find_lecture",
+        arguments: { title_or_ref: "nonexistent lecture" },
+      });
+      const sNf = nf.structuredContent as typeof sAmb;
+      assert.equal(sNf.status, "not_found");
+      assert.equal(sNf.candidates.length, 0);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("search_within_lecture enforces exact lecture_id and returns isError for unknown IDs", async () => {
+    const ctx = await connectInMemory(makeMockRetrieval());
+    try {
+      const ok = await ctx.client.callTool({
+        name: "search_within_lecture",
+        arguments: { lecture_id: "Carnal Mind Defined", query: "discernment" },
+      });
+      assert.notEqual(ok.isError, true);
+      const structured = ok.structuredContent as {
+        lecture_id: string;
+        count: number;
+        results: Array<{ text: string }>;
+      };
+      assert.equal(structured.lecture_id, "Carnal Mind Defined");
+      assert.equal(structured.count, 1);
+      const summaryText = (ok.content as Array<{ text: string }>)[0].text;
+      assert.ok(!summaryText.includes("EXACT_WITHIN_PASSAGE_BODY"));
+
+      const unknown = await ctx.client.callTool({
+        name: "search_within_lecture",
+        arguments: { lecture_id: "carnal mind", query: "discernment" },
+      });
+      assert.equal(unknown.isError, true);
+      const errText = (unknown.content as Array<{ text: string }>)[0].text;
+      assert.match(errText, /Unknown lecture_id/);
+      assert.match(errText, /find_lecture/);
+      assert.doesNotMatch(errText, /\n\s+at\s+/);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("masks internal errors and never leaks stack traces or secrets to MCP clients", async () => {
+    const logged: Array<{ toolName: string; err: unknown }> = [];
+    const failingRetrieval = makeMockRetrieval({
+      async searchByContent() {
+        throw new Error(
+          "Postgres connection error on secret_token_xyz\n    at Object.run (/internal/path.ts:42:9)"
+        );
+      },
+      async findDocument() {
+        const err = new Error("Request aborted");
+        err.name = "TimeoutError";
+        throw err;
+      },
+    });
+
+    const ctx = await connectInMemory(failingRetrieval, (toolName, err) => {
+      logged.push({ toolName, err });
+    });
+
+    try {
+      const res = await ctx.client.callTool({
+        name: "search_lectures",
+        arguments: { query: "test" },
+      });
+      assert.equal(res.isError, true);
+      const text = (res.content as Array<{ text: string }>)[0].text;
+      assert.ok(!text.includes("secret_token_xyz"));
+      assert.ok(!text.includes("/internal/path.ts"));
+      assert.match(text, /internal retrieval error/i);
+      assert.equal(logged.length, 1);
+
+      const timeoutRes = await ctx.client.callTool({
+        name: "find_lecture",
+        arguments: { title_or_ref: "Here I Am" },
+      });
+      assert.equal(timeoutRes.isError, true);
+      const timeoutText = (timeoutRes.content as Array<{ text: string }>)[0].text;
+      assert.match(timeoutText, /timed out/i);
+    } finally {
+      await ctx.close();
+    }
+  });
+});
