@@ -315,6 +315,14 @@ export default function Home() {
               Send
             </button>
           </form>
+
+          <p
+            data-testid="chat-notice"
+            className="mt-2 text-center text-xs leading-snug text-gray-400"
+          >
+            Unofficial AI tool. Answers can be wrong, so check the linked
+            source. Chats are logged to improve it.
+          </p>
         </div>
       </main>
     </div>
